@@ -44,14 +44,13 @@ jobs:
           gh release view "$tag" --json tagName,isDraft --jq '.tagName + " draft=" + (.isDraft|tostring)' >&2
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-      - name: Download existing kernel assets
+      - name: Download previous release assets
         env:
           RELEASE_TAG: ${{ steps.rel.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p release_assets modules
-          gh release download "$RELEASE_TAG" --pattern 'dfm-*.ko.zip' --dir release_assets
-          gh release download "$RELEASE_TAG" --pattern 'dfm-*.ko.zip.sha256' --dir release_assets
+          gh release download "$RELEASE_TAG" --dir release_assets
           test "$(ls release_assets/*.ko.zip | wc -l)" -eq 8
           (cd release_assets && sha256sum --check *.ko.zip.sha256)
           for archive in release_assets/*.ko.zip; do
@@ -105,17 +104,79 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Replace loader assets in release
+      - name: Create release with rebuilt loader
+        id: publish
         env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.rel.outputs.tag }}
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          loader="$(basename $(ls out/NFDriverLoader.Ver.*.sh))"
-          gh release upload "$RELEASE_TAG" "out/$loader" --clobber
-          gh release upload "$RELEASE_TAG" "out/$loader.sha256" --clobber
-          assets="$(gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG/assets?per_page=100" --paginate --jq '.[] | [.name, .size] | @tsv')"
-          expected="$(stat -c %s "out/$loader")"
-          actual="$(printf '%s\n' "$assets" | awk -v n="$loader" '$1 == n {print $2}')"
-          test "$actual" = "$expected"
-          echo "Updated $loader in $RELEASE_TAG ($actual bytes)"
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::RELEASE_TOKEN is not configured; refusing to publish."
+            exit 1
+          fi
+          login="$(gh api user --jq .login)"
+          if [ "$login" != "ZhaoSus" ]; then
+            echo "::error::RELEASE_TOKEN belongs to ${login}, expected ZhaoSus."
+            exit 1
+          fi
+          # Published releases are immutable; copy every old asset except the
+          # loader into a brand new release instead of mutating the old one.
+          find release_assets -maxdepth 1 -name 'NFDriverLoader.Ver.*' -delete
+          cp out/NFDriverLoader.Ver.* release_assets/
+          release_name="$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          release_tag="$(date -u '+%Y-%m-%d-%H%M%S')-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          release_id="$(
+            gh api --method POST "repos/$GITHUB_REPOSITORY/releases"               -f tag_name="$release_tag"               -f target_commitish="$GITHUB_SHA"               -f name="$release_name"               -f body="Loader-only rebuild from ${GITHUB_SHA}. Kernel modules copied unchanged from ${RELEASE_TAG}. Workflow: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}."               -F draft=true               --jq '.id'
+          )"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+          gh release upload "$release_tag" release_assets/*
+
+          assets="$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100"             --paginate --jq '.[] | [.name, .size] | @tsv')"
+          for file in release_assets/*; do
+            name="$(basename "$file")"
+            expected_size="$(stat -c %s "$file")"
+            actual_size="$(printf '%s\n' "$assets" | awk -v name="$name" '$1 == name {print $2}')"
+            if [ "$expected_size" -le 0 ] || [ "$actual_size" != "$expected_size" ]; then
+              echo "Release asset missing or size mismatch: $name" >&2
+              exit 1
+            fi
+          done
+
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id"             -F draft=false -f make_latest=true >/dev/null
+          author="$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" --jq .author.login)"
+          if [ "$author" != "ZhaoSus" ]; then
+            echo "::error::release author is ${author}, expected ZhaoSus."
+            exit 1
+          fi
+          mapfile -t tags < <(gh release list --limit 100 --json tagName --jq '.[].tagName')
+          for tag in "${tags[@]}"; do
+            if [ "$tag" = "$release_tag" ]; then
+              continue
+            fi
+            gh release delete "$tag" --yes --cleanup-tag || true
+          done
+          mapfile -t refs < <(gh api --paginate "repos/$GITHUB_REPOSITORY/git/refs/tags" --jq '.[].ref')
+          for ref in "${refs[@]}"; do
+            tag="${ref#refs/tags/}"
+            if [ "$tag" = "$release_tag" ]; then
+              continue
+            fi
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" || true
+          done
+
+      - name: Delete incomplete release
+        if: ${{ (failure() || cancelled()) && steps.publish.outputs.release_id != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.publish.outputs.release_tag }}
+          RELEASE_ID: ${{ steps.publish.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          draft="$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq '.draft')"
+          if [ "$draft" = true ]; then
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID"
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$RELEASE_TAG" || true
+          fi
