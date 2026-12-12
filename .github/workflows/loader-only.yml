@@ -9,7 +9,7 @@ on:
         default: ""
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: nfkernel-loader-only-${{ github.ref }}
@@ -107,6 +107,7 @@ jobs:
 
       - name: Replace loader assets in release
         env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.rel.outputs.tag }}
         run: |
           set -euo pipefail
