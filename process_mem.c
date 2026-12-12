@@ -439,7 +439,7 @@ long mem_open_process_mem(void __user *arg)
     if (!session->target) goto fail;
     get_task_comm(comm, session->target);
     cred = get_task_cred(session->target);
-    ret = strcmp(comm, "system_server") || !thread_group_leader(session->target) ||
+    ret = strcmp(comm, "system_server") || session->target->group_leader != session->target ||
           cred->user_ns != &init_user_ns || !uid_eq(cred->uid, KUIDT_INIT(1000)) ||
           !uid_eq(cred->euid, KUIDT_INIT(1000)) ? -EACCES : 0;
     put_cred(cred);

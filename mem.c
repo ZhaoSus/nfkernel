@@ -51,7 +51,7 @@ long mem_get_pid(void __user *arg)
     for_each_process(task) {
         /* 只认用户态主线程：内核线程没有 mm；同 comm 的子进程/线程不应作为
          * 绑定目标（comm 只有 16 字节，包名前缀可能撞名）。 */
-        if (!task->thread_group_leader || !task->mm)
+        if (task->group_leader != task || !task->mm)
             continue;
         if (strncmp(task->comm, req.name, TASK_COMM_LEN) == 0) {
             req.out_pid = task->pid;
@@ -88,7 +88,7 @@ long mem_get_pids(void __user *arg)
     rcu_read_lock();
     for_each_process(task) {
         /* 与 mem_get_pid 一致：只枚举用户态主线程（abi.h 注释也承诺 "process leaders"）。 */
-        if (!task->thread_group_leader || !task->mm)
+        if (task->group_leader != task || !task->mm)
             continue;
         if (strncmp(task->comm, req.name, TASK_COMM_LEN) != 0)
             continue;
