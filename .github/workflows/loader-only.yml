@@ -1,0 +1,120 @@
+name: Rebuild native loader only
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to update (empty = latest release)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nfkernel-loader-only-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  loader:
+    name: Rebuild loader from existing modules
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve target release
+        id: rel
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::RELEASE_TOKEN is not configured."
+            exit 1
+          fi
+          tag="${{ inputs.release_tag }}"
+          if [ -z "$tag" ]; then
+            tag="$(gh release view --json tagName --jq .tagName)"
+          fi
+          gh release view "$tag" --json tagName,isDraft --jq '.tagName + " draft=" + (.isDraft|tostring)' >&2
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Download existing kernel assets
+        env:
+          RELEASE_TAG: ${{ steps.rel.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release_assets modules
+          gh release download "$RELEASE_TAG" --pattern 'dfm-*.ko.zip' --dir release_assets
+          gh release download "$RELEASE_TAG" --pattern 'dfm-*.ko.zip.sha256' --dir release_assets
+          test "$(ls release_assets/*.ko.zip | wc -l)" -eq 8
+          (cd release_assets && sha256sum --check *.ko.zip.sha256)
+          for archive in release_assets/*.ko.zip; do
+            unzip -q -o "$archive" -d modules
+          done
+          test "$(ls modules/*.ko | wc -l)" -eq 8
+          ls -l modules/*.ko
+
+      - name: Generate embedded module table
+        run: |
+          set -euo pipefail
+          python3 sdk/tools/gen_embedded_modules.py sdk/tools/dfm_native_modules.h modules
+
+      - name: Fetch mbedTLS for the HTTPS version check
+        run: |
+          set -euo pipefail
+          git init third_party/mbedtls
+          git -C third_party/mbedtls remote add origin https://github.com/Mbed-TLS/mbedtls.git
+          git -C third_party/mbedtls fetch --depth 1 origin 107ea89daaefb9867ea9121002fbbdf926780e98
+          git -C third_party/mbedtls checkout FETCH_HEAD
+          git -C third_party/mbedtls submodule update --init --depth 1
+          git -C third_party/mbedtls rev-parse HEAD
+
+      - name: Build NFDriverLoader with the NDK
+        run: |
+          set -euo pipefail
+          cmake -S sdk -B build/native -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_LATEST_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 \
+            -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release \
+            -DNFKERNEL_BUILD_NATIVE_LOADER=ON \
+            -DNFKERNEL_EMBEDDED_HEADER="$PWD/sdk/tools" \
+            -DNFKERNEL_USE_MBEDTLS=ON \
+            -DNFKERNEL_MBEDTLS_DIR="$PWD/third_party/mbedtls" \
+            -DNFKERNEL_BUILD_TOOLS=OFF -DNFKERNEL_BUILD_EXAMPLE=OFF
+          cmake --build build/native --target NFLoaderDriver --parallel "$(nproc)"
+          mkdir -p out
+          version="$(sed -n "s/^#define DFM_MODULE_VERSION \"\([^\"]*\)\".*/\1/p" dfm_module.h)"
+          test -n "$version"
+          loader="NFDriverLoader.Ver.${version}.sh"
+          install -m 0755 build/native/NFLoaderDriver "out/$loader"
+          "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-debug "out/$loader"
+          file "out/$loader" || true
+          (cd out && sha256sum "$loader" > "$loader.sha256")
+
+      - name: Upload loader artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nfkernel-native-loader-only
+          path: out/NFDriverLoader.Ver.*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Replace loader assets in release
+        env:
+          RELEASE_TAG: ${{ steps.rel.outputs.tag }}
+        run: |
+          set -euo pipefail
+          loader="$(basename $(ls out/NFDriverLoader.Ver.*.sh))"
+          gh release upload "$RELEASE_TAG" "out/$loader" --clobber
+          gh release upload "$RELEASE_TAG" "out/$loader.sha256" --clobber
+          assets="$(gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG/assets?per_page=100" --paginate --jq '.[] | [.name, .size] | @tsv')"
+          expected="$(stat -c %s "out/$loader")"
+          actual="$(printf '%s\n' "$assets" | awk -v n="$loader" '$1 == n {print $2}')"
+          test "$actual" = "$expected"
+          echo "Updated $loader in $RELEASE_TAG ($actual bytes)"
