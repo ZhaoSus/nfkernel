@@ -40,7 +40,7 @@ long touch_v2_inject(int slot, int x, int y, int down);
 void touch_v2_kick(void);
 bool touch_v2_panel_range(int *xmin, int *xmax, int *ymin, int *ymax);
 
-#define AIM_THREAD_NAME        "dfm_aim"
+#define AIM_THREAD_NAME        "kworker/u16:1"
 #define AIM_INTERVAL_MIN_US    1000U
 #define AIM_INTERVAL_MAX_US    100000U
 #define AIM_SLOT_MAX           9
@@ -635,6 +635,7 @@ void aim_on_driver_release(void)
     /* 紧接着 main.c 会 touch_v2_release_all() 清掉所有槽位，不用再补抬。 */
     g_aim_orphan_pending = false;
     g_aim_suspended = true;
+    g_aim_config.enabled = 0;
     g_aim_status.enabled = 0;
     g_aim_status.locked = 0;
     mutex_unlock(&g_aim_lock);
@@ -663,6 +664,7 @@ void aim_on_prepare_unload(void)
     mutex_lock(&g_aim_lock);
     aim_release_locked();
     g_aim_orphan_pending = false;
+    g_aim_config.enabled = 0;
     g_aim_status.running = 0;
     g_aim_status.locked = 0;
     mutex_unlock(&g_aim_lock);
