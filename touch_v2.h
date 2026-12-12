@@ -8,5 +8,8 @@ long touch_v2_event(void __user *arg);
 void touch_v2_release_all(void);
 bool touch_v2_has_pending_events(void);
 void touch_v2_exit(void);
+long touch_v2_inject(int slot, int x, int y, int down);
+void touch_v2_kick(void);
+bool touch_v2_panel_range(int *xmin, int *xmax, int *ymin, int *ymax);
 
 #endif /* TOUCH_V2_H */
