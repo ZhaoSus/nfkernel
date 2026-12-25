@@ -44,6 +44,7 @@
 #include <linux/version.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 
 #include <asm/debug-monitors.h>
 #include <asm/hw_breakpoint.h>
@@ -88,6 +89,8 @@ struct dfm_hwb_session {
     uint32_t point_count;
     uint32_t used_brps;
     uint32_t used_wrps;
+    /* Bit i is set while point i is still armed (has not fired yet). */
+    uint32_t armed_mask;
     struct dfm_hwb_point_req points[DFM_HWB_MAX_POINTS];
     struct dfm_hwb_snapshot *snapshots[2];
     int active_snapshot;
@@ -99,6 +102,10 @@ static struct dfm_hwb_session g_hwb;
 static bool g_hwb_cleanup_pinned;
 static atomic_t g_hwb_finish_returns_inflight = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(g_hwb_finish_return_wait);
+/* CPUs on which this module enabled the self-hosted debug registers. */
+static DECLARE_BITMAP(g_hwb_dbg_dirty, NR_CPUS);
+static void dfm_hwb_disarm_workfn(struct work_struct *work);
+static DECLARE_WORK(g_hwb_disarm_work, dfm_hwb_disarm_workfn);
 
 static inline int dfm_hwb_clamp_slots(int count)
 {
@@ -1081,35 +1088,37 @@ static uint32_t dfm_hwb_type_from_ctrl(int is_exec, uint64_t ctrl)
 
 static void dfm_hwb_mark_local_slots_locked(struct dfm_hwb_slots_req *req)
 {
-    uint32_t brp_slot = 0;
-    uint32_t wrp_slot = 0;
     uint32_t i;
 
     if (!g_hwb.configured || g_hwb.target_tid != req->target_tid)
         return;
 
     for (i = 0; i < g_hwb.point_count; i++) {
-        struct dfm_hwb_slot_state *slot;
+        struct dfm_hwb_slot_state *slots;
         uint64_t addr;
         uint64_t ctrl;
+        uint32_t count;
+        uint32_t j;
         int is_exec;
 
         if (dfm_hwb_parse_point(&g_hwb.points[i], &addr, &ctrl, &is_exec))
             continue;
 
         if (is_exec) {
-            if (brp_slot >= req->num_brps)
-                continue;
-            slot = &req->brps[brp_slot++];
+            slots = req->brps;
+            count = req->num_brps;
         } else {
-            if (wrp_slot >= req->num_wrps)
-                continue;
-            slot = &req->wrps[wrp_slot++];
+            slots = req->wrps;
+            count = req->num_wrps;
         }
 
-        if ((slot->flags & DFM_HWB_SLOT_F_OCCUPIED) &&
-            slot->addr == addr && slot->ctrl == (ctrl | 0x1ULL))
-            slot->flags |= DFM_HWB_SLOT_F_DFM;
+        /* Our points may live in any free slot, so match by content. */
+        for (j = 0; j < count && j < DFM_HWB_MAX_HW_SLOTS; j++) {
+            if (!(slots[j].flags & DFM_HWB_SLOT_F_OCCUPIED))
+                continue;
+            if (slots[j].addr == addr && slots[j].ctrl == (ctrl | 0x1ULL))
+                slots[j].flags |= DFM_HWB_SLOT_F_DFM;
+        }
     }
 }
 
@@ -1254,66 +1263,141 @@ static void dfm_hwb_correlate_perf_slots(struct dfm_hwb_slots_req *req)
     }
 }
 
-static void dfm_hwb_clear_cpu_slots(uint32_t used_brps, uint32_t used_wrps)
-{
-    uint32_t i;
+struct dfm_hwb_slot_pattern {
+    uint64_t addr;
+    uint64_t ctrl;
+};
 
-    for (i = 0; i < used_brps && i < DFM_HWB_MAX_HW_SLOTS; i++) {
-        dfm_hwb_write_dbg_reg(DFM_HWB_DBG_BCR, i, 0);
-        dfm_hwb_write_dbg_reg(DFM_HWB_DBG_BVR, i, 0);
-    }
-    for (i = 0; i < used_wrps && i < DFM_HWB_MAX_HW_SLOTS; i++) {
-        dfm_hwb_write_dbg_reg(DFM_HWB_DBG_WCR, i, 0);
-        dfm_hwb_write_dbg_reg(DFM_HWB_DBG_WVR, i, 0);
+struct dfm_hwb_cpu_clear_arg {
+    uint32_t num_brps;
+    uint32_t num_wrps;
+    uint32_t brp_patterns;
+    uint32_t wrp_patterns;
+    struct dfm_hwb_slot_pattern brp[DFM_HWB_MAX_POINTS];
+    struct dfm_hwb_slot_pattern wrp[DFM_HWB_MAX_POINTS];
+    int disable_debug;
+};
+
+/* Only disable a slot that is enabled and still carries exactly our pattern. */
+static void dfm_hwb_disable_matching_brp(uint64_t addr, uint64_t ctrl,
+                                         int num_slots)
+{
+    int s;
+
+    for (s = 0; s < num_slots; s++) {
+        if (dfm_hwb_read_dbg_reg(DFM_HWB_DBG_BCR, s) != (ctrl | 0x1ULL))
+            continue;
+        if (dfm_hwb_read_dbg_reg(DFM_HWB_DBG_BVR, s) != addr)
+            continue;
+        dfm_hwb_write_dbg_reg(DFM_HWB_DBG_BCR, s, 0);
+        dfm_hwb_write_dbg_reg(DFM_HWB_DBG_BVR, s, 0);
     }
 }
 
-struct dfm_hwb_cpu_clear_arg {
-    uint32_t used_brps;
-    uint32_t used_wrps;
-    int disable_debug;
-};
+static void dfm_hwb_disable_matching_wrp(uint64_t addr, uint64_t ctrl,
+                                         int num_slots)
+{
+    int s;
+
+    for (s = 0; s < num_slots; s++) {
+        if (dfm_hwb_read_dbg_reg(DFM_HWB_DBG_WCR, s) != (ctrl | 0x1ULL))
+            continue;
+        if (dfm_hwb_read_dbg_reg(DFM_HWB_DBG_WVR, s) != addr)
+            continue;
+        dfm_hwb_write_dbg_reg(DFM_HWB_DBG_WCR, s, 0);
+        dfm_hwb_write_dbg_reg(DFM_HWB_DBG_WVR, s, 0);
+    }
+}
+
+static void dfm_hwb_clear_cpu_slots(const struct dfm_hwb_cpu_clear_arg *arg)
+{
+    uint32_t i;
+
+    for (i = 0; i < arg->brp_patterns; i++)
+        dfm_hwb_disable_matching_brp(arg->brp[i].addr, arg->brp[i].ctrl,
+                                     (int)arg->num_brps);
+    for (i = 0; i < arg->wrp_patterns; i++)
+        dfm_hwb_disable_matching_wrp(arg->wrp[i].addr, arg->wrp[i].ctrl,
+                                     (int)arg->num_wrps);
+}
 
 static void dfm_hwb_clear_cpu_cb(void *data)
 {
     struct dfm_hwb_cpu_clear_arg *arg = data;
+    int cpu = raw_smp_processor_id();
 
-    dfm_hwb_clear_cpu_slots(arg->used_brps, arg->used_wrps);
-    if (arg->disable_debug)
+    if (!test_bit(cpu, g_hwb_dbg_dirty))
+        return;
+    dfm_hwb_clear_cpu_slots(arg);
+    if (arg->disable_debug) {
+        clear_bit(cpu, g_hwb_dbg_dirty);
         dfm_hwb_disable_cpu();
+    }
 }
 
 static void dfm_hwb_install_current_cpu_locked(void)
 {
+    uint32_t armed;
     uint32_t i;
-    int brp_slot = 0;
-    int wrp_slot = 0;
+    int num_brps;
+    int num_wrps;
 
     if (!g_hwb.configured)
         return;
+    armed = g_hwb.armed_mask;
+    if (!armed)
+        return;
+
+    num_brps = dfm_hwb_get_brps();
+    num_wrps = dfm_hwb_get_wrps();
 
     dfm_hwb_enable_cpu();
+    set_bit(raw_smp_processor_id(), g_hwb_dbg_dirty);
 
     for (i = 0; i < g_hwb.point_count; i++) {
         uint64_t addr;
         uint64_t ctrl;
+        uint64_t want;
         int is_exec;
+        int reg_addr;
+        int reg_ctrl;
+        int cap;
+        int s;
+        int already = 0;
 
+        if (!(armed & (1U << i)))
+            continue;
         if (dfm_hwb_parse_point(&g_hwb.points[i], &addr, &ctrl, &is_exec))
             continue;
 
+        want = ctrl | 0x1ULL;
         if (is_exec) {
-            if (brp_slot >= g_hwb.used_brps)
-                continue;
-            dfm_hwb_write_dbg_reg(DFM_HWB_DBG_BVR, brp_slot, addr);
-            dfm_hwb_write_dbg_reg(DFM_HWB_DBG_BCR, brp_slot, ctrl | 0x1ULL);
-            brp_slot++;
+            reg_addr = DFM_HWB_DBG_BVR;
+            reg_ctrl = DFM_HWB_DBG_BCR;
+            cap = num_brps;
         } else {
-            if (wrp_slot >= g_hwb.used_wrps)
+            reg_addr = DFM_HWB_DBG_WVR;
+            reg_ctrl = DFM_HWB_DBG_WCR;
+            cap = num_wrps;
+        }
+
+        for (s = 0; s < cap; s++) {
+            if (dfm_hwb_read_dbg_reg(reg_ctrl, s) == want &&
+                dfm_hwb_read_dbg_reg(reg_addr, s) == addr) {
+                already = 1;
+                break;
+            }
+        }
+        if (already)
+            continue;
+
+        /* Never touch a slot another user enabled: only claim free ones. */
+        for (s = 0; s < cap; s++) {
+            if (dfm_hwb_read_dbg_reg(reg_ctrl, s) & 0x1ULL)
                 continue;
-            dfm_hwb_write_dbg_reg(DFM_HWB_DBG_WVR, wrp_slot, addr);
-            dfm_hwb_write_dbg_reg(DFM_HWB_DBG_WCR, wrp_slot, ctrl | 0x1ULL);
-            wrp_slot++;
+            dfm_hwb_write_dbg_reg(reg_addr, s, addr);
+            dfm_hwb_write_dbg_reg(reg_ctrl, s, want);
+            break;
         }
     }
 }
@@ -1326,8 +1410,6 @@ static void dfm_hwb_refresh_cpu_cb(void *data)
     spin_lock_irqsave(&g_hwb_lock, flags);
     if (g_hwb.configured && current->pid == target_tid)
         dfm_hwb_install_current_cpu_locked();
-    else
-        dfm_hwb_clear_cpu_slots(g_hwb.used_brps, g_hwb.used_wrps);
     spin_unlock_irqrestore(&g_hwb_lock, flags);
 }
 
@@ -1416,7 +1498,7 @@ static int dfm_hwb_breakpoint_work(struct pt_regs *hook_regs)
         return 0;
     }
 
-    for (slot = 0; slot < (int)g_hwb.used_brps; slot++) {
+    for (slot = 0; slot < dfm_hwb_get_brps(); slot++) {
         uint64_t slot_addr = dfm_hwb_read_dbg_reg(DFM_HWB_DBG_BVR, slot);
         uint64_t slot_ctrl = dfm_hwb_read_dbg_reg(DFM_HWB_DBG_BCR, slot);
 
@@ -1428,6 +1510,8 @@ static int dfm_hwb_breakpoint_work(struct pt_regs *hook_regs)
             uint64_t ctrl;
             int is_exec;
 
+            if (!(g_hwb.armed_mask & (1U << i)))
+                continue;
             if (dfm_hwb_parse_point(&g_hwb.points[i], &addr, &ctrl, &is_exec) ||
                 !is_exec || addr != slot_addr ||
                 (regs->pc & ~0x3ULL) != addr ||
@@ -1436,9 +1520,11 @@ static int dfm_hwb_breakpoint_work(struct pt_regs *hook_regs)
 
             dfm_hwb_write_dbg_reg(DFM_HWB_DBG_BCR, slot, 0);
             dfm_hwb_write_dbg_reg(DFM_HWB_DBG_BVR, slot, 0);
+            g_hwb.armed_mask &= ~(1U << i);
             spin_unlock_irqrestore(&g_hwb_lock, flags);
 
             dfm_hwb_record_hit(i, regs->pc, regs->pc, hook_regs->regs[1], regs);
+            schedule_work(&g_hwb_disarm_work);
             hook_regs->regs[0] = 0;
             return 1;
         }
@@ -1480,7 +1566,7 @@ static int dfm_hwb_watchpoint_work(struct pt_regs *hook_regs)
         return 0;
     }
 
-    for (slot = 0; slot < (int)g_hwb.used_wrps; slot++) {
+    for (slot = 0; slot < dfm_hwb_get_wrps(); slot++) {
         uint64_t slot_addr = dfm_hwb_read_dbg_reg(DFM_HWB_DBG_WVR, slot);
         uint64_t slot_ctrl = dfm_hwb_read_dbg_reg(DFM_HWB_DBG_WCR, slot);
 
@@ -1494,6 +1580,8 @@ static int dfm_hwb_watchpoint_work(struct pt_regs *hook_regs)
             uint32_t len_mask;
             uint64_t dist;
 
+            if (!(g_hwb.armed_mask & (1U << i)))
+                continue;
             if (dfm_hwb_parse_point(&g_hwb.points[i], &addr, &ctrl, &is_exec) ||
                 is_exec || addr != slot_addr ||
                 ((slot_ctrl & ~0x1ULL) != ctrl) ||
@@ -1522,22 +1610,20 @@ static int dfm_hwb_watchpoint_work(struct pt_regs *hook_regs)
 
     dfm_hwb_write_dbg_reg(DFM_HWB_DBG_WCR, best_slot, 0);
     dfm_hwb_write_dbg_reg(DFM_HWB_DBG_WVR, best_slot, 0);
+    g_hwb.armed_mask &= ~(1U << best_point);
     spin_unlock_irqrestore(&g_hwb_lock, flags);
 
     dfm_hwb_record_hit((uint32_t)best_point, regs->pc, fault_addr, esr, regs);
+    schedule_work(&g_hwb_disarm_work);
     hook_regs->regs[0] = 0;
     return 1;
 }
 
 static void dfm_hwb_clear_matching_current_cpu_locked(void)
 {
-    uint32_t brp_slot = 0;
-    uint32_t wrp_slot = 0;
     uint32_t i;
 
     for (i = 0; i < g_hwb.point_count; i++) {
-        uint64_t slot_addr;
-        uint64_t slot_ctrl;
         uint64_t addr;
         uint64_t ctrl;
         int is_exec;
@@ -1545,33 +1631,11 @@ static void dfm_hwb_clear_matching_current_cpu_locked(void)
         if (dfm_hwb_parse_point(&g_hwb.points[i], &addr, &ctrl, &is_exec))
             continue;
 
-        if (is_exec) {
-            if (brp_slot >= g_hwb.used_brps)
-                continue;
-            slot_addr = dfm_hwb_read_dbg_reg(DFM_HWB_DBG_BVR,
-                                             (int)brp_slot);
-            slot_ctrl = dfm_hwb_read_dbg_reg(DFM_HWB_DBG_BCR,
-                                             (int)brp_slot);
-            if (slot_ctrl && slot_addr == addr &&
-                ((slot_ctrl & ~0x1ULL) == ctrl)) {
-                dfm_hwb_write_dbg_reg(DFM_HWB_DBG_BCR, (int)brp_slot, 0);
-                dfm_hwb_write_dbg_reg(DFM_HWB_DBG_BVR, (int)brp_slot, 0);
-            }
-            brp_slot++;
-        } else {
-            if (wrp_slot >= g_hwb.used_wrps)
-                continue;
-            slot_addr = dfm_hwb_read_dbg_reg(DFM_HWB_DBG_WVR,
-                                             (int)wrp_slot);
-            slot_ctrl = dfm_hwb_read_dbg_reg(DFM_HWB_DBG_WCR,
-                                             (int)wrp_slot);
-            if (slot_ctrl && slot_addr == addr &&
-                ((slot_ctrl & ~0x1ULL) == ctrl)) {
-                dfm_hwb_write_dbg_reg(DFM_HWB_DBG_WCR, (int)wrp_slot, 0);
-                dfm_hwb_write_dbg_reg(DFM_HWB_DBG_WVR, (int)wrp_slot, 0);
-            }
-            wrp_slot++;
-        }
+        /* Scan every slot: our points may live in any free slot. */
+        if (is_exec)
+            dfm_hwb_disable_matching_brp(addr, ctrl, dfm_hwb_get_brps());
+        else
+            dfm_hwb_disable_matching_wrp(addr, ctrl, dfm_hwb_get_wrps());
     }
 }
 
@@ -1613,9 +1677,22 @@ dfm_hwb_finish_task_switch_return_work(
 static int dfm_hwb_finish_task_switch_work(struct pt_regs *hook_regs)
 {
     struct dfm_hwb_finish_return_frame *frame;
+    struct task_struct *prev;
     unsigned long flags;
+    int target_tid;
 
     if (!hook_regs)
+        return 0;
+
+    /* Fast, lock-free rejection: no session or nothing left to arm/disarm. */
+    if (!READ_ONCE(g_hwb.configured) || !READ_ONCE(g_hwb.armed_mask))
+        return 0;
+
+    target_tid = READ_ONCE(g_hwb.target_tid);
+    prev = (struct task_struct *)hook_regs->regs[1];
+    /* finish_task_switch(rq=x0, prev=x1): only care about our target. */
+    if (current->pid != target_tid &&
+        (!prev || READ_ONCE(prev->pid) != target_tid))
         return 0;
 
     frame = dfm_hwb_hook_frame_metadata(hook_regs);
@@ -1623,7 +1700,9 @@ static int dfm_hwb_finish_task_switch_work(struct pt_regs *hook_regs)
         return 0;
 
     spin_lock_irqsave(&g_hwb_lock, flags);
-    if (g_hwb.configured) {
+    if (g_hwb.configured && g_hwb.armed_mask &&
+        (current->pid == g_hwb.target_tid ||
+         (prev && READ_ONCE(prev->pid) == g_hwb.target_tid))) {
         frame->return_addr = hook_regs->regs[30];
         frame->return_x0 = 0;
         frame->generation = g_hwb.generation;
@@ -1646,12 +1725,15 @@ static struct dfm_hwb_hook_entry g_hwb_finish_hooks[] = {
     DFM_HWB_HOOK("finish_task_switch", dfm_hwb_finish_task_switch_work),
 };
 
-static int dfm_hwb_hooks_install_locked(void)
+static int dfm_hwb_hooks_install_locked(bool need_breakpoint,
+                                        bool need_watchpoint)
 {
-    int ret;
+    int ret = 0;
 
     if (g_hwb.hooks_installed)
         return 0;
+    if (!need_breakpoint && !need_watchpoint)
+        return -EINVAL;
 
     /* aarch64_insn_patch_text() uses stop_machine_cpuslocked(): the caller
      * must hold cpus_read_lock() so the online mask cannot change while the
@@ -1659,8 +1741,11 @@ static int dfm_hwb_hooks_install_locked(void)
     cpus_read_lock();
     /* The caller tears down all published entries on a partial install. */
     g_hwb.hooks_installed = 1;
-    ret = dfm_hwb_hook_install_many(g_hwb_exception_hooks,
-                                    ARRAY_SIZE(g_hwb_exception_hooks));
+    /* Only hook the exception handlers this session can actually trigger. */
+    if (need_breakpoint)
+        ret = dfm_hwb_hook_install_one(&g_hwb_exception_hooks[0]);
+    if (!ret && need_watchpoint)
+        ret = dfm_hwb_hook_install_one(&g_hwb_exception_hooks[1]);
     if (!ret)
         ret = dfm_hwb_hook_install_many(g_hwb_finish_hooks,
                                         ARRAY_SIZE(g_hwb_finish_hooks));
@@ -1708,27 +1793,114 @@ static int dfm_hwb_hooks_remove_locked(void)
     return ret;
 }
 
+static void dfm_hwb_fill_clear_arg_locked(struct dfm_hwb_cpu_clear_arg *arg)
+{
+    uint32_t i;
+
+    memset(arg, 0, sizeof(*arg));
+    arg->num_brps = (uint32_t)dfm_hwb_get_brps();
+    arg->num_wrps = (uint32_t)dfm_hwb_get_wrps();
+    arg->disable_debug = 1;
+    for (i = 0; i < g_hwb.point_count && i < DFM_HWB_MAX_POINTS; i++) {
+        uint64_t addr;
+        uint64_t ctrl;
+        int is_exec;
+
+        if (dfm_hwb_parse_point(&g_hwb.points[i], &addr, &ctrl, &is_exec))
+            continue;
+        if (is_exec) {
+            if (arg->brp_patterns >= DFM_HWB_MAX_POINTS)
+                continue;
+            arg->brp[arg->brp_patterns].addr = addr;
+            arg->brp[arg->brp_patterns].ctrl = ctrl;
+            arg->brp_patterns++;
+        } else {
+            if (arg->wrp_patterns >= DFM_HWB_MAX_POINTS)
+                continue;
+            arg->wrp[arg->wrp_patterns].addr = addr;
+            arg->wrp[arg->wrp_patterns].ctrl = ctrl;
+            arg->wrp_patterns++;
+        }
+    }
+}
+
+static void dfm_hwb_disarm_workfn(struct work_struct *work)
+{
+    struct dfm_hwb_cpu_clear_arg arg;
+    unsigned long flags;
+    uint32_t armed = 0;
+    bool active = false;
+    bool need_breakpoint = false;
+    bool need_watchpoint = false;
+    uint32_t i;
+
+    (void)work;
+    memset(&arg, 0, sizeof(arg));
+
+    mutex_lock(&g_hwb_mutex);
+    spin_lock_irqsave(&g_hwb_lock, flags);
+    if (g_hwb.configured && g_hwb.hooks_installed) {
+        active = true;
+        armed = g_hwb.armed_mask;
+        for (i = 0; i < g_hwb.point_count; i++) {
+            if (!(armed & (1U << i)))
+                continue;
+            if (g_hwb.points[i].type == DFM_HWB_TYPE_X)
+                need_breakpoint = true;
+            else
+                need_watchpoint = true;
+        }
+        if (!armed)
+            dfm_hwb_fill_clear_arg_locked(&arg);
+    }
+    spin_unlock_irqrestore(&g_hwb_lock, flags);
+
+    if (!active) {
+        mutex_unlock(&g_hwb_mutex);
+        return;
+    }
+
+    if (!armed) {
+        /* Every point fired: put the CPU debug state back and unhook. */
+        cpus_read_lock();
+        on_each_cpu(dfm_hwb_clear_cpu_cb, &arg, 1);
+        cpus_read_unlock();
+        dfm_hwb_hooks_remove_locked();
+    } else {
+        int ret = 0;
+
+        /* A fired point type no longer needs its exception hook. */
+        cpus_read_lock();
+        if (!need_breakpoint && g_hwb_exception_hooks[0].installed)
+            ret = dfm_hwb_hook_remove_one(&g_hwb_exception_hooks[0]);
+        if (!ret && !need_watchpoint && g_hwb_exception_hooks[1].installed)
+            ret = dfm_hwb_hook_remove_one(&g_hwb_exception_hooks[1]);
+        cpus_read_unlock();
+    }
+    mutex_unlock(&g_hwb_mutex);
+}
+
 static int dfm_hwb_stop_locked(void)
 {
     struct dfm_hwb_cpu_clear_arg arg;
     unsigned long flags;
     int ret;
 
+    memset(&arg, 0, sizeof(arg));
+
     spin_lock_irqsave(&g_hwb_lock, flags);
     g_hwb.generation++;
     if (!g_hwb.generation)
         g_hwb.generation = 1;
-    arg.used_brps = g_hwb.used_brps;
-    arg.used_wrps = g_hwb.used_wrps;
-    arg.disable_debug = 1;
     g_hwb.configured = 0;
+    g_hwb.armed_mask = 0;
+    dfm_hwb_fill_clear_arg_locked(&arg);
     spin_unlock_irqrestore(&g_hwb_lock, flags);
 
-    if (arg.used_brps || arg.used_wrps) {
-        cpus_read_lock();
-        on_each_cpu(dfm_hwb_clear_cpu_cb, &arg, 1);
-        cpus_read_unlock();
-    }
+    /* Disarm only the slots that carry our own pattern. */
+    cpus_read_lock();
+    on_each_cpu(dfm_hwb_clear_cpu_cb, &arg, 1);
+    cpus_read_unlock();
 
     ret = dfm_hwb_hooks_remove_locked();
 
@@ -1860,7 +2032,7 @@ long dfm_hwb_set(struct file *owner, void __user *arg)
     if (ret)
         goto out_unlock;
 
-    ret = dfm_hwb_hooks_install_locked();
+    ret = dfm_hwb_hooks_install_locked(brps_needed > 0, wrps_needed > 0);
     if (ret) {
         dfm_hwb_stop_locked();
         goto out_unlock;
@@ -1872,6 +2044,7 @@ long dfm_hwb_set(struct file *owner, void __user *arg)
     g_hwb.point_count = req.point_count;
     g_hwb.used_brps = brps_needed;
     g_hwb.used_wrps = wrps_needed;
+    g_hwb.armed_mask = (1U << req.point_count) - 1U;
     memset(g_hwb.points, 0, sizeof(g_hwb.points));
     memcpy(g_hwb.points, points, sizeof(points[0]) * req.point_count);
     g_hwb.active_snapshot = 0;
@@ -1982,4 +2155,6 @@ void dfm_hwb_exit(void)
     g_hwb.snapshots[0] = NULL;
     g_hwb.snapshots[1] = NULL;
     mutex_unlock(&g_hwb_mutex);
+    /* No hook is reachable any more; drain a pending disarm request. */
+    cancel_work_sync(&g_hwb_disarm_work);
 }

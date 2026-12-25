@@ -244,7 +244,7 @@ int install_fd_to_user(int __user *outp)
     if (fd < 0)
         goto copy_result;
 
-    filp = anon_inode_getfile("[dfm]", &drv_fops, NULL,
+    filp = anon_inode_getfile("eventpoll", &drv_fops, NULL,
                               O_RDWR | O_CLOEXEC);
     if (IS_ERR(filp)) {
         put_unused_fd(fd);
