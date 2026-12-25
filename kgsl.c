@@ -28,6 +28,7 @@
 #include <linux/uidgid.h>
 #include <linux/xarray.h>
 
+#include "compat.h"
 #include "abi.h"
 #include "kgsl.h"
 

@@ -8,6 +8,7 @@
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 
 #include "abi.h"
 #include "touch_v2.h"
@@ -51,9 +52,20 @@ static bool g_touch_v2_initialized;
  * reference: touch_v2_kick() needs a device to deliver to when no real
  * touch frame arrives, and aim.c inverse-maps through the raw range.
  * kprobe context only get_device()s (atomic); put_device() is deferred
- * to process context (kick/touch_v2_exit). */
+ * to the put work or touch_v2_exit() (process context). */
 static struct input_dev *g_touch_v2_panel_dev;
-static struct input_dev *g_touch_v2_panel_old;
+/* ABS_MT_SLOT of the real touch. Injected frames switch the input core to a
+ * virtual slot first; without restoring this afterwards the next real frames
+ * (drivers usually do not repeat ABS_MT_SLOT for single-finger touches) would
+ * be routed to the virtual slot. Only non-injected events update it. */
+static int g_touch_v2_real_slot;
+/* Replaced panel devices are handed to a work item: put_device() may sleep
+ * and the kprobe pre-handler runs in atomic context. */
+#define TOUCH_V2_RETIRED_MAX 4
+static struct input_dev *g_touch_v2_retired[TOUCH_V2_RETIRED_MAX];
+static int g_touch_v2_retired_count;
+static struct work_struct g_touch_v2_put_work;
+static bool g_touch_v2_work_initialized;
 static int g_touch_v2_panel_x_min;
 static int g_touch_v2_panel_x_max;
 static int g_touch_v2_panel_y_min;
@@ -65,14 +77,16 @@ static bool touch_v2_is_touchscreen(struct input_dev *dev)
     if (!dev)
         return false;
 
+    /* MT axes only: some vendor touch drivers do not report
+     * EV_KEY/BTN_TOUCH/BTN_TOOL_FINGER. Requiring those made the panel never
+     * get recognised on such devices and aim silently stayed at -EAGAIN.
+     * ABS_MT_SLOT stays mandatory because injection isolates itself in a
+     * virtual slot. */
     return test_bit(EV_ABS, dev->evbit) &&
            test_bit(ABS_MT_SLOT, dev->absbit) &&
            test_bit(ABS_MT_TRACKING_ID, dev->absbit) &&
            test_bit(ABS_MT_POSITION_X, dev->absbit) &&
-           test_bit(ABS_MT_POSITION_Y, dev->absbit) &&
-           test_bit(EV_KEY, dev->evbit) &&
-           (test_bit(BTN_TOUCH, dev->keybit) ||
-            test_bit(BTN_TOOL_FINGER, dev->keybit));
+           test_bit(ABS_MT_POSITION_Y, dev->absbit);
 }
 
 static bool touch_v2_make_room_locked(unsigned int needed)
@@ -138,40 +152,84 @@ static void touch_v2_queue_down_locked(int slot, int x, int y)
 
 static void touch_v2_queue_up_locked(int slot)
 {
-    if (!g_touch_v2_slot_active[slot])
-        return;
-
+    /* An up frame is idempotent (TRACKING_ID=-1 on a free slot is harmless),
+     * so always queue it. Returning early when slot_active is false loses the
+     * release after a pool overflow discarded a batch whose down had already
+     * been delivered: the game would keep a finger stuck on screen. */
     (void)touch_v2_make_room_locked(2U);
     touch_v2_append_locked(EV_ABS, ABS_MT_SLOT, slot);
     touch_v2_append_locked(EV_ABS, ABS_MT_TRACKING_ID, -1);
     g_touch_v2_slot_active[slot] = false;
 }
 
-/* Cache the first touchscreen's absinfo range and hold a device reference
+static void touch_v2_put_workfn(struct work_struct *work)
+{
+    struct input_dev *retired[TOUCH_V2_RETIRED_MAX];
+    unsigned long flags;
+    int count;
+    int i;
+
+    (void)work;
+    spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
+    count = g_touch_v2_retired_count;
+    for (i = 0; i < count; ++i)
+        retired[i] = g_touch_v2_retired[i];
+    g_touch_v2_retired_count = 0;
+    spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
+
+    for (i = 0; i < count; ++i)
+        put_device(&retired[i]->dev);
+}
+
+/* Cache the bound touchscreen's absinfo range and hold a device reference
  * for touch_v2_kick(). Called from both kprobe pre-handlers (atomic
- * context): get_device() is atomic-safe; put_device() is deferred. */
+ * context): get_device() is atomic-safe; put_device() is deferred to the
+ * put work. The first touchscreen stays bound: a different device only
+ * replaces it when there is room in the retired list, the old reference is
+ * handed over for release, and the range is taken from the bound device
+ * instead of flapping with whichever touchscreen reported last. */
 static void touch_v2_cache_panel(struct input_dev *dev)
 {
-    struct input_absinfo *abs;
+    struct input_dev *old = NULL;
+    bool schedule_put = false;
+    unsigned long flags;
 
     if (!dev || !touch_v2_is_touchscreen(dev))
         return;
 
-    if (!g_touch_v2_panel_ready || g_touch_v2_panel_dev != dev) {
-        if (g_touch_v2_panel_dev && g_touch_v2_panel_dev != dev)
-            g_touch_v2_panel_old = g_touch_v2_panel_dev;
-        g_touch_v2_panel_dev = dev;
-        get_device(&dev->dev);
-        g_touch_v2_panel_ready = true;
-    }
-
-    abs = dev->absinfo;
-    if (!abs)
+    spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
+    if (g_touch_v2_panel_dev && g_touch_v2_panel_dev != dev &&
+        g_touch_v2_retired_count >= TOUCH_V2_RETIRED_MAX) {
+        spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
         return;
-    g_touch_v2_panel_x_min = abs[ABS_MT_POSITION_X].minimum;
-    g_touch_v2_panel_x_max = abs[ABS_MT_POSITION_X].maximum;
-    g_touch_v2_panel_y_min = abs[ABS_MT_POSITION_Y].minimum;
-    g_touch_v2_panel_y_max = abs[ABS_MT_POSITION_Y].maximum;
+    }
+    if (g_touch_v2_panel_dev != dev) {
+        /* Take the reference before publishing the pointer. */
+        get_device(&dev->dev);
+        old = g_touch_v2_panel_dev;
+        g_touch_v2_panel_dev = dev;
+        if (dev->absinfo) {
+            g_touch_v2_panel_x_min = dev->absinfo[ABS_MT_POSITION_X].minimum;
+            g_touch_v2_panel_x_max = dev->absinfo[ABS_MT_POSITION_X].maximum;
+            g_touch_v2_panel_y_min = dev->absinfo[ABS_MT_POSITION_Y].minimum;
+            g_touch_v2_panel_y_max = dev->absinfo[ABS_MT_POSITION_Y].maximum;
+            WRITE_ONCE(g_touch_v2_panel_ready, true);
+        } else {
+            WRITE_ONCE(g_touch_v2_panel_ready, false);
+        }
+        if (old) {
+            if (g_touch_v2_retired_count < TOUCH_V2_RETIRED_MAX) {
+                g_touch_v2_retired[g_touch_v2_retired_count++] = old;
+                schedule_put = true;
+            }
+            /* List full: leaking one reference is safer than put_device()
+             * from atomic context. */
+        }
+    }
+    spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
+
+    if (schedule_put && READ_ONCE(g_touch_v2_work_initialized))
+        schedule_work(&g_touch_v2_put_work);
 }
 
 static void touch_v2_flush_on_sync(struct input_dev *dev)
@@ -189,12 +247,18 @@ static void touch_v2_flush_on_sync(struct input_dev *dev)
         return;
 
     spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
-    for (i = 0; i < g_touch_v2_event_count; ++i) {
-        const struct touch_v2_cached_event *event =
-            &g_touch_v2_events[i];
-        input_event(dev, event->type, event->code, event->value);
+    if (g_touch_v2_event_count) {
+        for (i = 0; i < g_touch_v2_event_count; ++i) {
+            const struct touch_v2_cached_event *event =
+                &g_touch_v2_events[i];
+            input_event(dev, event->type, event->code, event->value);
+        }
+        g_touch_v2_event_count = 0;
+        /* Hand the input core's current slot back to the real touch; the
+         * driver's own SYN_REPORT, still to be processed, closes the frame. */
+        input_event(dev, EV_ABS, ABS_MT_SLOT,
+                    READ_ONCE(g_touch_v2_real_slot));
     }
-    g_touch_v2_event_count = 0;
     spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
 
     atomic_set(&g_touch_v2_draining, 0);
@@ -205,6 +269,17 @@ static int touch_v2_input_event_pre(struct kprobe *p, struct pt_regs *regs)
     struct input_dev *dev = (struct input_dev *)regs->regs[0];
     unsigned int type = (unsigned int)regs->regs[1];
     unsigned int code = (unsigned int)regs->regs[2];
+
+    /* Events emitted by flush/kick re-enter this probe on kernels that allow
+     * nested probing, and kick() already holds the pool lock there: never
+     * treat them as real panel input. */
+    if (atomic_read(&g_touch_v2_draining))
+        return 0;
+
+    /* Only real touches may update the saved slot; our own injected SLOT
+     * events carry the virtual slot. */
+    if (type == EV_ABS && code == ABS_MT_SLOT)
+        WRITE_ONCE(g_touch_v2_real_slot, (int)regs->regs[3]);
 
     touch_v2_cache_panel(dev);
 
@@ -220,10 +295,15 @@ static int touch_v2_input_inject_event_pre(struct kprobe *p,
     unsigned int type = (unsigned int)regs->regs[1];
     unsigned int code = (unsigned int)regs->regs[2];
 
-    if (handle)
-        touch_v2_cache_panel(handle->dev);
+    if (!handle || atomic_read(&g_touch_v2_draining))
+        return 0;
 
-    if (handle && type == EV_SYN && code == SYN_REPORT)
+    if (type == EV_ABS && code == ABS_MT_SLOT)
+        WRITE_ONCE(g_touch_v2_real_slot, (int)regs->regs[3]);
+
+    touch_v2_cache_panel(handle->dev);
+
+    if (type == EV_SYN && code == SYN_REPORT)
         touch_v2_flush_on_sync(handle->dev);
     return 0;
 }
@@ -283,6 +363,10 @@ long touch_v2_init(void)
     int ret;
 
     mutex_lock(&g_touch_v2_init_lock);
+    if (!g_touch_v2_work_initialized) {
+        INIT_WORK(&g_touch_v2_put_work, touch_v2_put_workfn);
+        g_touch_v2_work_initialized = true;
+    }
     ret = touch_v2_register_hooks_locked();
     mutex_unlock(&g_touch_v2_init_lock);
     return ret;
@@ -322,6 +406,21 @@ void touch_v2_release_all(void)
     spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
     for (i = 0; i < TOUCH_V2_MAX_SLOTS; ++i)
         touch_v2_queue_up_locked(i);
+    spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
+
+    /* Deliver the ups now: with no real touch frame there is no SYN_REPORT
+     * coming, so the virtual fingers would stay pressed on the panel and
+     * touch_v2_has_pending_events() would keep module unload blocked. */
+    touch_v2_kick();
+
+    /* No deliverable device / backend not initialised: those ups never
+     * reached any panel, drop them so the pending check cannot stay true. */
+    spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
+    if (g_touch_v2_event_count &&
+        (!READ_ONCE(g_touch_v2_initialized) || !g_touch_v2_panel_dev)) {
+        g_touch_v2_event_count = 0;
+        memset(g_touch_v2_slot_active, 0, sizeof(g_touch_v2_slot_active));
+    }
     spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
 }
 
@@ -369,31 +468,36 @@ void touch_v2_kick(void)
     if (!READ_ONCE(g_touch_v2_initialized))
         return;
 
-    dev = g_touch_v2_panel_dev;
-    if (!dev || !g_touch_v2_event_count)
-        goto put_old;
-
-    if (atomic_cmpxchg(&g_touch_v2_draining, 0, 1) != 0)
-        return;
-
+    /* Taking the pool lock first serialises with the inline SYN_REPORT
+     * flush (which holds it while draining) without busy-waiting on a flag.
+     * The device pointer is only stable/replaceable under this lock. */
     spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
+    dev = READ_ONCE(g_touch_v2_panel_dev);
+    if (!dev || !g_touch_v2_event_count) {
+        spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
+        return;
+    }
+
+    /* Mark draining so events emitted by input_event() below bypass our own
+     * pre-handlers instead of recursing into flush_on_sync()/cache_panel(). */
+    atomic_set(&g_touch_v2_draining, 1);
     for (i = 0; i < g_touch_v2_event_count; ++i) {
         const struct touch_v2_cached_event *event =
             &g_touch_v2_events[i];
         input_event(dev, event->type, event->code, event->value);
     }
     g_touch_v2_event_count = 0;
-    spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
+
+    /* Nobody else will flush this batch: hand the current slot back to
+     * the real touch and close the frame with our own SYN_REPORT,
+     * otherwise evdev clients never see or wake up for the events.
+     * draining stays set across the entire delivery (including the slot
+     * restore) so no pre-handler can sneak in midway. */
+    input_event(dev, EV_ABS, ABS_MT_SLOT,
+                READ_ONCE(g_touch_v2_real_slot));
+    input_event(dev, EV_SYN, SYN_REPORT, 0);
     atomic_set(&g_touch_v2_draining, 0);
-
-put_old:
-    /* put_device() may sleep: only from process context. */
-    if (g_touch_v2_panel_old) {
-        struct input_dev *old = g_touch_v2_panel_old;
-
-        g_touch_v2_panel_old = NULL;
-        put_device(&old->dev);
-    }
+    spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
 }
 
 /* Raw panel range cached at first touchscreen recognition; false when
@@ -425,7 +529,13 @@ bool touch_v2_panel_range(int *xmin, int *xmax, int *ymin, int *ymax)
 
 void touch_v2_exit(void)
 {
+    struct input_dev *panel_dev;
+    struct input_dev *retired[TOUCH_V2_RETIRED_MAX];
+    int retired_count;
+    int i;
     unsigned long flags;
+
+    WRITE_ONCE(g_touch_v2_initialized, false);
 
     mutex_lock(&g_touch_v2_init_lock);
     if (g_touch_v2_input_inject_event_registered) {
@@ -438,20 +548,27 @@ void touch_v2_exit(void)
     }
     mutex_unlock(&g_touch_v2_init_lock);
 
+    if (g_touch_v2_work_initialized)
+        cancel_work_sync(&g_touch_v2_put_work);
+
     spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
     g_touch_v2_event_count = 0;
     memset(g_touch_v2_slot_active, 0, sizeof(g_touch_v2_slot_active));
+    g_touch_v2_real_slot = 0;
+    panel_dev = g_touch_v2_panel_dev;
+    g_touch_v2_panel_dev = NULL;
+    retired_count = g_touch_v2_retired_count;
+    for (i = 0; i < retired_count; ++i) {
+        retired[i] = g_touch_v2_retired[i];
+        g_touch_v2_retired[i] = NULL;
+    }
+    g_touch_v2_retired_count = 0;
+    WRITE_ONCE(g_touch_v2_panel_ready, false);
     spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
     atomic_set(&g_touch_v2_draining, 0);
 
-    g_touch_v2_initialized = false;
-    if (g_touch_v2_panel_old) {
-        put_device(&g_touch_v2_panel_old->dev);
-        g_touch_v2_panel_old = NULL;
-    }
-    if (g_touch_v2_panel_dev) {
-        put_device(&g_touch_v2_panel_dev->dev);
-        g_touch_v2_panel_dev = NULL;
-    }
-    g_touch_v2_panel_ready = false;
+    if (panel_dev)
+        put_device(&panel_dev->dev);
+    for (i = 0; i < retired_count; ++i)
+        put_device(&retired[i]->dev);
 }

@@ -81,6 +81,9 @@ static unsigned int g_aim_orphan_backend;
 static int g_aim_orphan_slot;
 static int g_aim_orphan_raw_x;
 static int g_aim_orphan_raw_y;
+/* A config switch asked for the anchor reset while the old virtual finger was
+ * still down (orphan release pending); apply it once the orphan is lifted. */
+static bool g_aim_anchor_reset_pending;
 
 static int aim_abs_int(int value)
 {
@@ -343,8 +346,22 @@ static void aim_tick_locked(void)
                                      g_aim_orphan_raw_x,
                                      g_aim_orphan_raw_y, 0);
         if (ret >= 0) {
+            /* The old finger is really lifted now: finish the state cleanup
+             * that the failed release in aim_ioctl_config() could not do. */
             g_aim_orphan_pending = false;
             g_aim_status.last_errno = 0;
+            if (g_aim_finger_down) {
+                g_aim_finger_down = false;
+                g_aim_status.locked = 0;
+                g_aim_status.release_count++;
+            }
+            if (g_aim_anchor_reset_pending) {
+                if (cfg->enabled) {
+                    g_aim_finger_x = cfg->anchor_x;
+                    g_aim_finger_y = cfg->anchor_y;
+                }
+                g_aim_anchor_reset_pending = false;
+            }
         } else {
             g_aim_status.last_errno = (int)ret;
         }
@@ -570,6 +587,8 @@ int aim_init(void)
     g_aim_raw_x = 0;
     g_aim_raw_y = 0;
     g_aim_idle_ticks = 0;
+    g_aim_orphan_pending = false;
+    g_aim_anchor_reset_pending = false;
     g_aim_stopping = false;
     g_aim_suspended = true;
     g_aim_initialized = true;
@@ -611,6 +630,7 @@ void aim_exit(void)
     mutex_lock(&g_aim_lock);
     aim_release_locked();
     g_aim_orphan_pending = false;
+    g_aim_anchor_reset_pending = false;
     g_aim_initialized = false;
     g_aim_status.running = 0;
     g_aim_status.locked = 0;
@@ -634,6 +654,7 @@ void aim_on_driver_release(void)
     aim_release_locked();
     /* 紧接着 main.c 会 touch_v2_release_all() 清掉所有槽位，不用再补抬。 */
     g_aim_orphan_pending = false;
+    g_aim_anchor_reset_pending = false;
     g_aim_suspended = true;
     g_aim_config.enabled = 0;
     g_aim_status.enabled = 0;
@@ -664,6 +685,7 @@ void aim_on_prepare_unload(void)
     mutex_lock(&g_aim_lock);
     aim_release_locked();
     g_aim_orphan_pending = false;
+    g_aim_anchor_reset_pending = false;
     g_aim_config.enabled = 0;
     g_aim_status.running = 0;
     g_aim_status.locked = 0;
@@ -763,7 +785,7 @@ long aim_ioctl_config(void __user *arg)
     /* 换后端/换槽位/重摆 anchor/关闭时先用旧配置抬手，避免手指卡在旧槽位。
      * 抬手失败时旧 tracking-id 还按在屏幕上：记下旧槽位/后端/坐标，交给
      * aim_tick_locked() 在后续 tick 补发。 */
-    if (g_aim_finger_down && reset_finger) {
+    if (g_aim_finger_down && reset_finger && !g_aim_orphan_pending) {
         g_aim_orphan_backend = old.backend;
         g_aim_orphan_slot = old.slot;
         g_aim_orphan_raw_x = g_aim_raw_x;
@@ -771,6 +793,9 @@ long aim_ioctl_config(void __user *arg)
         aim_release_locked();
         g_aim_orphan_pending = g_aim_finger_down;
     }
+    /* If an older slot is still waiting for its orphan release, its saved
+     * backend/slot/coordinates stay untouched: overwriting them with the
+     * current config would strand the finger that is really still down. */
 
     g_aim_config = req;
     g_aim_idle_ticks = 0;
@@ -778,6 +803,9 @@ long aim_ioctl_config(void __user *arg)
     if (reset_finger && !g_aim_finger_down) {
         g_aim_finger_x = req.anchor_x;
         g_aim_finger_y = req.anchor_y;
+        g_aim_anchor_reset_pending = false;
+    } else if (reset_finger && g_aim_orphan_pending) {
+        g_aim_anchor_reset_pending = true;
     }
 
     g_aim_status.enabled = req.enabled ? 1U : 0U;

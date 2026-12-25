@@ -26,6 +26,7 @@
 #include <linux/vmalloc.h>
 #include <net/sock.h>
 
+#include "compat.h"
 #include "abi.h"
 #include "udp_capture.h"
 
@@ -43,7 +44,6 @@ static struct pid *g_udp_identity;
 static struct sock *g_udp_socket;
 static u64 g_udp_generation;
 static struct file *(*g_udp_get_task_file)(struct task_struct *, unsigned int);
-static struct socket *(*g_udp_file_socket)(struct file *);
 static u16 g_udp_min_len = 16;
 static u16 g_udp_max_len = UDP_CAP_MAX_PAYLOAD;
 static u64 g_udp_seq;
@@ -360,7 +360,12 @@ static __nocfi struct file *udp_get_task_file(struct task_struct *task,
 
 static __nocfi struct socket *udp_file_socket(struct file *file)
 {
-    return g_udp_file_socket(file);
+    int err = 0;
+
+    /* 5.10 takes (file, int *err); newer kernels take (file) only. The
+     * compat prototype passes a spare int pointer: older kernels write
+     * -ENOTSOCK into it for non-socket files, newer ones ignore it. */
+    return dfm_sock_from_file(file, &err);
 }
 
 long udp_capture_bind_fd(void __user *arg)
@@ -398,9 +403,7 @@ long udp_capture_bind_fd(void __user *arg)
     }
     if (!g_udp_get_task_file)
         g_udp_get_task_file = (void *)kallsyms_lookup_name("fget_task");
-    if (!g_udp_file_socket)
-        g_udp_file_socket = (void *)kallsyms_lookup_name("sock_from_file");
-    if (!g_udp_get_task_file || !g_udp_file_socket) {
+    if (!g_udp_get_task_file || !dfm_sock_from_file) {
         ret = -EOPNOTSUPP;
         goto failed;
     }

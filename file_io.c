@@ -15,6 +15,7 @@
 #include <linux/uidgid.h>
 #include <linux/version.h>
 
+#include "compat.h"
 #include "abi.h"
 #include "file_io.h"
 

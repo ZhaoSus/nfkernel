@@ -18,6 +18,7 @@
 #if defined(CONFIG_SECURITY_SELINUX) && defined(CONFIG_KRETPROBES)
 /* Use the target kernel's declarations, including its gfp_t/CFI types. */
 #include "avc.h"
+#include "compat.h"
 
 static const char sf_context[] = "u:r:surfaceflinger:s0";
 static const char netd_context[] = "u:r:netd:s0";

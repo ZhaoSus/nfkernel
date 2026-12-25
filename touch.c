@@ -404,7 +404,6 @@ static ssize_t touch_read_proxy(struct file *file, char __user *buf,
         goto out_read;
     }
     mutex_unlock(&g_touch_lock);
-    mutex_unlock(&g_touch_lock);
 
     ret = copy_to_user(buf, g_touch_final_events.events, copy_size)
         ? -EFAULT : (ssize_t)copy_size;
@@ -805,13 +804,23 @@ void touch_release_all(void)
 
 int touch_quiesce_read_hook(void)
 {
+    int ret = 0;
+
     mutex_lock(&g_touch_hook_lock);
-    touch_unregister_read_hook_now();
+    /* A still-installed evdev proxy keeps depending on the read hook: do not
+     * tear the hook down on an unload attempt that is going to fail with
+     * -EBUSY anyway, otherwise new opens stop being patched and
+     * touch_start_read_hook() refuses to register the hook again while the
+     * proxy is installed. */
+    if (READ_ONCE(g_touch_status.installed))
+        ret = -EBUSY;
+    else
+        touch_unregister_read_hook_now();
     mutex_unlock(&g_touch_hook_lock);
 
     /* The probe can no longer queue work. */
     cancel_work_sync(&g_touch_stop_read_work);
-    return READ_ONCE(g_touch_status.installed) ? -EBUSY : 0;
+    return ret;
 }
 
 void touch_exit(void)

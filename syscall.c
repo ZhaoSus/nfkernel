@@ -28,6 +28,7 @@
 #include <linux/uaccess.h>
 #include <linux/user_namespace.h>
 #include <linux/version.h>
+#include "compat.h"
 
 #include <asm/cacheflush.h>
 #include <asm/pgtable.h>
@@ -635,6 +636,16 @@ long syscall_cpu_clock_set_target(void __user *arg)
         return -EFAULT;
     if (req.pid < 0)
         return -EINVAL;
+
+    /* The CPU-clock hooks are installed lazily on the first real SET_TARGET:
+     * patching live sys_call_table slots during finit_module can watchdog
+     * the phone. Only the initial sentinel triggers a (re)try; -ESHUTDOWN
+     * from exit must not be revived. */
+    if (req.pid && g_cpu_clock_status == -EOPNOTSUPP) {
+        ret = syscall_cpu_clock_init();
+        if (ret)
+            return ret;
+    }
 
     mutex_lock(&g_cpu_clock_mutex);
     if (req.pid) {

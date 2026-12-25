@@ -50,6 +50,7 @@
 #include <asm/insn.h>
 #include <asm/ptrace.h>
 
+#include "compat.h"
 #include "abi.h"
 #include "dfm_hwb.h"
 
@@ -918,7 +919,9 @@ static struct task_struct *dfm_hwb_get_task(int tid)
 static struct perf_event_context *
 dfm_hwb_task_perf_context(struct task_struct *task)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+/* task->perf_event_ctxp became a single pointer in v6.2 (no longer an
+ * array indexed by perf_sw_context). */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
     return rcu_dereference(task->perf_event_ctxp);
 #else
     return rcu_dereference(task->perf_event_ctxp[perf_sw_context]);
@@ -1650,15 +1653,19 @@ static int dfm_hwb_hooks_install_locked(void)
     if (g_hwb.hooks_installed)
         return 0;
 
+    /* aarch64_insn_patch_text() uses stop_machine_cpuslocked(): the caller
+     * must hold cpus_read_lock() so the online mask cannot change while the
+     * entry/trampoline instructions are patched (and lockdep stays quiet). */
+    cpus_read_lock();
     /* The caller tears down all published entries on a partial install. */
     g_hwb.hooks_installed = 1;
     ret = dfm_hwb_hook_install_many(g_hwb_exception_hooks,
                                     ARRAY_SIZE(g_hwb_exception_hooks));
-    if (ret)
-        return ret;
-
-    return dfm_hwb_hook_install_many(g_hwb_finish_hooks,
-                                     ARRAY_SIZE(g_hwb_finish_hooks));
+    if (!ret)
+        ret = dfm_hwb_hook_install_many(g_hwb_finish_hooks,
+                                        ARRAY_SIZE(g_hwb_finish_hooks));
+    cpus_read_unlock();
+    return ret;
 }
 
 static int dfm_hwb_hooks_remove_locked(void)
@@ -1668,6 +1675,10 @@ static int dfm_hwb_hooks_remove_locked(void)
     if (!g_hwb.hooks_installed)
         return 0;
 
+    /* aarch64_insn_patch_text() needs cpus_read_lock() held (it uses
+     * stop_machine_cpuslocked()); also blocks CPU hotplug while we wait for
+     * in-flight redirected returns below. */
+    cpus_read_lock();
     ret = dfm_hwb_hook_remove_many(g_hwb_finish_hooks, ARRAY_SIZE(g_hwb_finish_hooks));
     /*
      * finish_task_switch() runs before __schedule() reenables preemption.
@@ -1681,6 +1692,7 @@ static int dfm_hwb_hooks_remove_locked(void)
     }
     exception_ret = dfm_hwb_hook_remove_many(g_hwb_exception_hooks,
                                              ARRAY_SIZE(g_hwb_exception_hooks));
+    cpus_read_unlock();
     if (!ret)
         ret = exception_ret;
     g_hwb.hooks_installed = ret != 0;

@@ -14,6 +14,7 @@
 #include <linux/uidgid.h>
 #include <linux/user_namespace.h>
 
+#include "compat.h"
 #include "abi.h"
 #include "sf_groups.h"
 

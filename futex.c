@@ -21,6 +21,7 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
+#include "compat.h"
 #include "abi.h"
 #include "futex.h"
 #include "sf_avc.h"
@@ -218,6 +219,7 @@ static int sample_waiter(struct futex_context *context,struct task_struct *task,
        !wait_matches(args,address,bitset))goto out;
     before=wait_inactive(task,state);
     if(!before){result=-EAGAIN;goto out;}
+    if(!dfm_get_wchan)goto out;
     wchan=get_wchan(task);
     if(wchan<futex_sleep_start||wchan-futex_sleep_start>=futex_sleep_size)
         goto out;
@@ -340,10 +342,13 @@ long dfm_futex_waiters(struct file *owner, void __user *arg)
     if (IS_ERR(context)) error = PTR_ERR(context);
     else error = collect_waiters(context, req.address, req.operation, req.bitset,
                                   threads, req.capacity, &req.out_count);
+    mutex_unlock(&contexts_lock);
+    /* User copies can fault/sleep indefinitely; never do them under the
+     * global contexts_lock or a stalled caller blocks every futex ioctl and
+     * close() of the driver. */
     if (!error && ((req.out_count && copy_to_user(u64_to_user_ptr(req.out_threads),
             threads, req.out_count * sizeof(*threads))) ||
             copy_to_user(arg, &req, sizeof(req)))) error = -EFAULT;
-    mutex_unlock(&contexts_lock);
     kfree(threads);
     return error;
 }

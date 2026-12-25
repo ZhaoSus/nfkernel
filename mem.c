@@ -46,6 +46,8 @@ long mem_get_pid(void __user *arg)
 
     req.name[sizeof(req.name) - 1] = '\0';
     req.out_pid = -1;
+    if (req.name[0] == '\0')
+        return -EINVAL;
 
     rcu_read_lock();
     for_each_process(task) {
@@ -122,6 +124,8 @@ long mem_get_module_base(void __user *arg)
     req.name[sizeof(req.name) - 1] = '\0';
     req.out_base = 0;
     req.out_size = 0;
+    if (req.name[0] == '\0')
+        return -EINVAL;
 
     rcu_read_lock();
     task = pid_task(find_vpid(req.pid), PIDTYPE_PID);
@@ -319,6 +323,8 @@ long mem_get_module_path(void __user *arg)
 
     req.name[sizeof(req.name) - 1] = '\0';
     req.out_path[0] = '\0';
+    if (req.name[0] == '\0')
+        return -EINVAL;
 
     rcu_read_lock();
     task = pid_task(find_vpid(req.pid), PIDTYPE_PID);
@@ -1334,12 +1340,15 @@ static ssize_t nc_memrw_cache(struct mm_struct *mm, unsigned long addr, char __u
         if (!virt)
             break;
 
-        if (!cached && pfn_valid(PFN_DOWN(phys))) {
+        if (!cached && ____pa_is_mapped_ram(phys) &&
+            pfn_valid(PFN_DOWN(phys))) {
             /* The NC alias is not coherent with the target cached view, so
              * clean the target lines to PoC before reading through it. Device
              * and reserved PFNs are not in the linear map; dc cvac on the
              * corresponding phys_to_virt() address would fault. The read below
-             * then fails safe through ____phys_to_virt_nc(). */
+             * then fails safe through ____phys_to_virt_nc(). pfn_valid() is
+             * not enough on >=6.6 (generic sparsemem returns true for NOMAP
+             * PFNs), so require the linear-map membership check too. */
             unsigned long line = dcache_min_line();
             unsigned long c_va = (unsigned long)phys_to_virt(phys);
             unsigned long s = c_va & ~(line - 1);
@@ -1389,7 +1398,8 @@ static ssize_t nc_memread_kernel(struct mm_struct *mm, unsigned long addr, char 
         if (!virt)
             break;
 
-        if (!cached && pfn_valid(PFN_DOWN(phys))) {
+        if (!cached && ____pa_is_mapped_ram(phys) &&
+            pfn_valid(PFN_DOWN(phys))) {
             unsigned long line = dcache_min_line();
             unsigned long c_va = (unsigned long)phys_to_virt(phys);
             unsigned long s = c_va & ~(line - 1);
