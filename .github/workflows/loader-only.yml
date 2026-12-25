@@ -75,12 +75,12 @@ jobs:
           set -euo pipefail
           mkdir -p release_assets modules
           gh release download "$RELEASE_TAG" --dir release_assets
-          test "$(ls release_assets/*.ko.zip | wc -l)" -eq 8
+          test "$(ls release_assets/*.ko.zip | wc -l)" -eq 6
           (cd release_assets && sha256sum --check *.ko.zip.sha256)
           for archive in release_assets/*.ko.zip; do
             unzip -q -o "$archive" -d modules
           done
-          test "$(ls modules/*.ko | wc -l)" -eq 8
+          test "$(ls modules/*.ko | wc -l)" -eq 6
           ls -l modules/*.ko
 
         if: steps.guard.outputs.skip != 'true'
