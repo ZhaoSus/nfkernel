@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(zskernel VERSION 2.0 LANGUAGES CXX)
+    project(nfkernel VERSION 2.0 LANGUAGES CXX)
 endif()
 
 if(NOT ANDROID OR NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
@@ -16,32 +16,32 @@ option(NFKERNEL_BUILD_EXAMPLE "Build the SDK calling example" ON)
 # The kernel ABI is the only source of truth, including in installed SDKs.
 configure_file(../abi.h include/dfm/abi.h COPYONLY)
 
-add_library(zskernel_sdk STATIC src/driver.cpp src/loader.cpp)
-add_library(zskernel::sdk ALIAS zskernel_sdk)
-set_target_properties(zskernel_sdk PROPERTIES
+add_library(nfkernel_sdk STATIC src/driver.cpp src/loader.cpp)
+add_library(nfkernel::sdk ALIAS nfkernel_sdk)
+set_target_properties(nfkernel_sdk PROPERTIES
     EXPORT_NAME sdk
     POSITION_INDEPENDENT_CODE ON
 )
-target_compile_features(zskernel_sdk PUBLIC cxx_std_20)
-target_compile_options(zskernel_sdk PRIVATE -Wall -Wextra -Wpedantic)
-target_include_directories(zskernel_sdk PUBLIC
+target_compile_features(nfkernel_sdk PUBLIC cxx_std_20)
+target_compile_options(nfkernel_sdk PRIVATE -Wall -Wextra -Wpedantic)
+target_include_directories(nfkernel_sdk PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
-target_link_libraries(zskernel_sdk PUBLIC log)
+target_link_libraries(nfkernel_sdk PUBLIC log)
 # Propagate ELF alignment to tools and external consumers for 16 KiB devices.
-target_link_options(zskernel_sdk INTERFACE "LINKER:-z,max-page-size=16384")
+target_link_options(nfkernel_sdk INTERFACE "LINKER:-z,max-page-size=16384")
 
 if(NFKERNEL_BUILD_TOOLS)
     add_executable(dfm_loader tools/dfm_loader.cpp)
-    target_link_libraries(dfm_loader PRIVATE zskernel::sdk)
+    target_link_libraries(dfm_loader PRIVATE nfkernel::sdk)
     target_compile_options(dfm_loader PRIVATE -Wall -Wextra -Wpedantic)
     install(TARGETS dfm_loader RUNTIME DESTINATION bin)
 endif()
 if(NFKERNEL_BUILD_EXAMPLE)
     add_executable(dfm_example examples/basic.cpp)
-    target_link_libraries(dfm_example PRIVATE zskernel::sdk)
+    target_link_libraries(dfm_example PRIVATE nfkernel::sdk)
     target_compile_options(dfm_example PRIVATE -Wall -Wextra -Wpedantic)
     install(TARGETS dfm_example RUNTIME DESTINATION bin)
 endif()
@@ -77,19 +77,19 @@ if(NFKERNEL_BUILD_NATIVE_LOADER)
 endif()
 
 include(CMakePackageConfigHelpers)
-configure_package_config_file(cmake/zskernelConfig.cmake.in
-    "${CMAKE_CURRENT_BINARY_DIR}/zskernelConfig.cmake"
-    INSTALL_DESTINATION lib/cmake/zskernel
+configure_package_config_file(cmake/nfkernelConfig.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/nfkernelConfig.cmake"
+    INSTALL_DESTINATION lib/cmake/nfkernel
 )
-write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/zskernelConfigVersion.cmake"
+write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/nfkernelConfigVersion.cmake"
     VERSION 2.0 COMPATIBILITY SameMajorVersion
 )
-install(TARGETS zskernel_sdk EXPORT zskernelTargets ARCHIVE DESTINATION lib)
-install(EXPORT zskernelTargets NAMESPACE zskernel:: DESTINATION lib/cmake/zskernel)
+install(TARGETS nfkernel_sdk EXPORT nfkernelTargets ARCHIVE DESTINATION lib)
+install(EXPORT nfkernelTargets NAMESPACE nfkernel:: DESTINATION lib/cmake/nfkernel)
 install(FILES
-    "${CMAKE_CURRENT_BINARY_DIR}/zskernelConfig.cmake"
-    "${CMAKE_CURRENT_BINARY_DIR}/zskernelConfigVersion.cmake"
-    DESTINATION lib/cmake/zskernel
+    "${CMAKE_CURRENT_BINARY_DIR}/nfkernelConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/nfkernelConfigVersion.cmake"
+    DESTINATION lib/cmake/nfkernel
 )
 install(DIRECTORY include/dfm DESTINATION include)
 install(FILES ../abi.h DESTINATION include/dfm)

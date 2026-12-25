@@ -942,7 +942,7 @@ enum LoadedDfmOwner {
     kLoadedForeign,
 };
 
-/* D43 is private to zskernel: enenkernel leaves the command number unused, so
+/* D43 is private to nfkernel: enenkernel leaves the command number unused, so
  * the kernel returns ENOTTY there. Any other answer (including EINVAL from an
  * empty batch) proves the command was recognised by our module. */
 static LoadedDfmOwner detect_loaded_dfm_owner() {

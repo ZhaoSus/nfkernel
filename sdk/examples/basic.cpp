@@ -4,23 +4,23 @@
  *     -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26
  *     -DANDROID_STL=c++_static -DCMAKE_BUILD_TYPE=Release
  *   cmake --build cmake-build-debug
- *   cmake --install cmake-build-debug --prefix out/zskernel
+ *   cmake --install cmake-build-debug --prefix out/nfkernel
  *
  * Integrate the source SDK in another NDK CMake project:
  *   set(NFKERNEL_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
  *   set(NFKERNEL_BUILD_EXAMPLE OFF CACHE BOOL "" FORCE)
- *   add_subdirectory(/path/to/zskernel/sdk zskernel-sdk)
- *   target_link_libraries(your_target PRIVATE zskernel::sdk)
- * Or use find_package(zskernel CONFIG REQUIRED) with zskernel_DIR set to
- * <installed-sdk>/lib/cmake/zskernel; examples/CMakeLists.txt is a complete
+ *   add_subdirectory(/path/to/nfkernel/sdk nfkernel-sdk)
+ *   target_link_libraries(your_target PRIVATE nfkernel::sdk)
+ * Or use find_package(nfkernel CONFIG REQUIRED) with nfkernel_DIR set to
+ * <installed-sdk>/lib/cmake/nfkernel; examples/CMakeLists.txt is a complete
  * consumer. An explicit package directory also works with the NDK's sysroot
  * search restrictions.
  *
  * Deploy the combined CI archive after extraction (contains bin/ and modules/):
- *   adb push zskernel-arm64-v8a /data/local/tmp/zskernel
- *   adb shell su -c 'chmod 755 /data/local/tmp/zskernel/bin/dfm_loader /data/local/tmp/zskernel/bin/dfm_example'
- *   adb shell su -c '/data/local/tmp/zskernel/bin/dfm_loader'
- *   adb shell su -c '/data/local/tmp/zskernel/bin/dfm_example <PID> <MODULE_NAME>'
+ *   adb push nfkernel-arm64-v8a /data/local/tmp/nfkernel
+ *   adb shell su -c 'chmod 755 /data/local/tmp/nfkernel/bin/dfm_loader /data/local/tmp/nfkernel/bin/dfm_example'
+ *   adb shell su -c '/data/local/tmp/nfkernel/bin/dfm_loader'
+ *   adb shell su -c '/data/local/tmp/nfkernel/bin/dfm_example <PID> <MODULE_NAME>'
  * To load within this process, pass a .ko file as the final argument instead.
  * No target process is required when running without arguments: it reads self.
  */

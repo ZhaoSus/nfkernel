@@ -15,7 +15,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: zskernel-loader-only-${{ github.ref }}
+  group: nfkernel-loader-only-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -126,7 +126,7 @@ jobs:
       - name: Upload loader artifact
         uses: actions/upload-artifact@v4
         with:
-          name: zskernel-native-loader-only
+          name: nfkernel-native-loader-only
           path: out/NFDriverLoader.Ver.*
           if-no-files-found: error
           retention-days: 14
