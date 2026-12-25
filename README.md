@@ -1,6 +1,6 @@
-# zskernel
+# nfkernel
 
-This repository maintains the Android kernel module `dfm.ko`, its shared ABI in [abi.h](abi.h), and the module release workflow. The userspace driver, loader, and tools are maintained in `dfm-plus-gongyi`.
+This repository (`ZhaoSus/nfkernel`) maintains the Android kernel module `dfm.ko`, its shared ABI in [abi.h](abi.h), the userspace driver and loader under `sdk/`, and the release workflows. Every release ships one module per supported KMI plus the matching `NFDriverLoader` built against those same modules.
 
 ## Build
 
