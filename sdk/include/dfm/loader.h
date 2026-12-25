@@ -23,7 +23,7 @@ const char* module_filename(std::string_view release);
  *   dfm::close();
  *
  * Initialize/load before starting SDK worker threads. Errors are written to
- * stderr and Android logcat (tag: nfkernel), including in Release builds. */
+ * stderr and Android logcat (tag: zskernel), including in Release builds. */
 bool load_module_file(const char* path, std::string_view params = {});
 
 /* Select nf-android*.ko from this directory using uname(), then load it.

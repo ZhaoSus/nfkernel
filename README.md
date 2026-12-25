@@ -1,4 +1,4 @@
-# nfkernel
+# zskernel
 
 This repository maintains the Android kernel module `dfm.ko`, its shared ABI in [abi.h](abi.h), and the module release workflow. The userspace driver, loader, and tools are maintained in `dfm-plus-gongyi`.
 

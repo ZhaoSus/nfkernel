@@ -21,7 +21,6 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
-#include "compat.h"
 #include "abi.h"
 #include "futex.h"
 #include "sf_avc.h"
@@ -219,7 +218,6 @@ static int sample_waiter(struct futex_context *context,struct task_struct *task,
        !wait_matches(args,address,bitset))goto out;
     before=wait_inactive(task,state);
     if(!before){result=-EAGAIN;goto out;}
-    if(!dfm_get_wchan)goto out;
     wchan=get_wchan(task);
     if(wchan<futex_sleep_start||wchan-futex_sleep_start>=futex_sleep_size)
         goto out;
@@ -405,7 +403,6 @@ long dfm_capabilities(void __user *arg)
     req.out_abi_version = DFM_CAPABILITIES_ABI_VERSION;
     req.out_features = DFM_CAP_REQUIRED | DFM_CAP_FILE_OBSERVER;
     if (dfm_sf_avc_ready())
-        req.out_features |= DFM_CAP_SF_AVC_BYPASS |
-                            DFM_CAP_SF_NETD_SOCKET;
+        req.out_features |= DFM_CAP_SF_AVC_BYPASS | DFM_CAP_SF_NETD_SOCKET;
     return copy_to_user(arg, &req, sizeof(req)) ? -EFAULT : 0;
 }

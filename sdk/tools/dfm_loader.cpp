@@ -32,8 +32,8 @@ static void usage(const char* program) {
         "--status only checks the existing NF interface; it never loads a module.\n"
         "Exit codes: 0 = ready/help, 1 = load/connection failure, 2 = usage error.\n\n"
         "Device example:\n"
-        "  adb shell su -c '/data/local/tmp/nfkernel/bin/dfm_loader'\n"
-        "  adb shell su -c '/data/local/tmp/nfkernel/bin/dfm_loader --module /data/local/tmp/dfm.ko'\n",
+        "  adb shell su -c '/data/local/tmp/zskernel/bin/dfm_loader'\n"
+        "  adb shell su -c '/data/local/tmp/zskernel/bin/dfm_loader --module /data/local/tmp/dfm.ko'\n",
         program, program, program, program, program, program, program, program, program);
 }
 
@@ -850,7 +850,7 @@ int main(int argc, char** argv) {
                               : loader::load_module_from_directory(directory, params);
     dfm::close();
     if (!ready) {
-        std::fputs("BS load failed; see the error above or logcat -s nfkernel.\n", stderr);
+        std::fputs("BS load failed; see the error above or logcat -s zskernel.\n", stderr);
         return 1;
     }
     std::puts("NF module loaded; subsequent applications should call dfm::init().");

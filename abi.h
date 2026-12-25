@@ -110,6 +110,7 @@ struct dfm_file_observer_open_req {
 /* Offsets are signed. A transport failure is an ioctl error. A successful
  * observation of a native syscall failure returns a positive out_errno.
  * Identity is local to the observer and shared by dup aliases. */
+ * do not distinguish reuse of a released file address within one session.
 struct dfm_file_observer_query_req {
     uint32_t version, target_fd, op, reserved0;
     int64_t offset;

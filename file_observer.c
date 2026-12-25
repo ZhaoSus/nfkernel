@@ -26,7 +26,6 @@ typedef struct fileattr dfm_fileattr_t;
 #endif
 #endif
 
-#include "compat.h"
 #include "abi.h"
 #include "file_observer.h"
 
@@ -43,10 +42,8 @@ struct dfm_file_observer {
 };
 
 /* Caller holds observer->lock and a live, temporary reference to file.
- * Tokens are local to one QUERY: the table is cleared before each query, so
- * duplicate fds for the same live file share a token, while a released file
- * address can never alias a later file and the 64-entry table cannot fill up
- * over the lifetime of an observer. */
+ * Tokens are local to this invocation and preserve aliases of a live file.
+ * Reuse of a released file address within the invocation is not distinguished. */
 static int remember_file(struct dfm_file_observer *observer, struct file *file,
                          u64 *token)
 {
@@ -403,11 +400,6 @@ static int observe_target(struct dfm_file_observer *observer,
     error = live_target(observer);
     if (error)
         return error;
-    /* Identity is per-query: never retain a released struct file address in
-     * the token table across queries.  This also keeps the table from
-     * filling up after many distinct one-shot fds. */
-    observer->count = 0;
-    memset(observer->file_keys, 0, sizeof(observer->file_keys));
     if (req->target_fd > INT_MAX) {
         req->out_errno = EBADF;
         return 0;

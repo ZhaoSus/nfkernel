@@ -328,6 +328,7 @@ static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
     tw->cb.func = install_fd_tw_func;
 
     if (task_work_add(current, &tw->cb, TWA_RESUME)) {
+        pr_warn("task_work_add failed\n");
         kfree(tw);
         install_put();
     }
@@ -437,6 +438,8 @@ static void prepare_unload_workfn(struct work_struct *work)
     if (!ret)
         dfm_sf_avc_exit();
 done:
+    if (ret)
+        pr_warn("unload preparation failed: %d\n", ret);
     g_unload_result = ret;
     complete(&g_unload_done);
 }
@@ -534,6 +537,28 @@ static int expose_unload_controls(void) { return -EOPNOTSUPP; }
 
 /* ---- module init/exit ---- */
 
+static bool __init proc_entry_exists(const char *name)
+{
+    struct path path;
+
+    if (kern_path(name, 0, &path))
+        return false;
+    path_put(&path);
+    return true;
+}
+
+static void __init remove_inte_proc_entries(void)
+{
+    /* Best-effort existence checks avoid removing already absent entries.
+     * Checking existence only looks up the path; it does not open/read it. */
+    if (proc_entry_exists("/proc/inte_ko"))
+        remove_proc_entry("inte_ko", NULL);
+    if (proc_entry_exists("/proc/inte_systbl"))
+        remove_proc_entry("inte_systbl", NULL);
+    if (proc_entry_exists("/proc/inte_status"))
+        remove_proc_entry("inte_status", NULL);
+}
+
 static int __init mod_init(void)
 {
     int ret;
@@ -597,6 +622,7 @@ static int __init mod_init(void)
      * finit_module is the difference from the known-good build and can
      * watchdog/reboot the phone before userspace even starts. */
     (void)kgsl_hide_init();
+    remove_inte_proc_entries();
 
     ret = aim_init();
     if (ret < 0) {

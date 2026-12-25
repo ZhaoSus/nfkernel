@@ -1,5 +1,4 @@
-#define pr_fmt(fmt) fmt
-#include "dfm_log.h"
+#define pr_fmt(fmt) KBUILD_MODNAME ": udp-cap: " fmt
 
 #include <linux/cpumask.h>
 #include <linux/cred.h>
@@ -27,7 +26,6 @@
 #include <linux/vmalloc.h>
 #include <net/sock.h>
 
-#include "compat.h"
 #include "abi.h"
 #include "udp_capture.h"
 
@@ -44,6 +42,8 @@ static struct pid *g_udp_identity;
 /* A socket reference does not keep the native file descriptor open. */
 static struct sock *g_udp_socket;
 static u64 g_udp_generation;
+static struct file *(*g_udp_get_task_file)(struct task_struct *, unsigned int);
+static struct socket *(*g_udp_file_socket)(struct file *);
 static u16 g_udp_min_len = 16;
 static u16 g_udp_max_len = UDP_CAP_MAX_PAYLOAD;
 static u64 g_udp_seq;
@@ -57,7 +57,7 @@ static u32 g_udp_count;
 static struct udp_cap_packet *g_udp_pool;
 static struct udp_cap_packet *g_udp_ring[UDP_CAP_RING];
 static struct udp_cap_packet *g_udp_read_slots[UDP_CAP_READ_MAX];
-static struct udp_cap_packet **g_udp_scratch;
+static DEFINE_PER_CPU(struct udp_cap_packet *, g_udp_scratch);
 static struct udp_cap_packet *g_udp_stage;
 static DEFINE_MUTEX(g_udp_read_lock);
 
@@ -160,7 +160,7 @@ static int udp_rcv_one_pre(struct kprobe *p, struct pt_regs *regs)
     /* Kprobe handlers cannot migrate and recursive probes are suppressed.
      * Thus this CPU's scratch packet is private until it is published.
      * Configuration changes unregister/drain the probe before updating it. */
-    scratch = &g_udp_scratch[smp_processor_id()];
+    scratch = this_cpu_ptr(&g_udp_scratch);
     slot = *scratch;
     if (udp_fill_packet(skb, slot))
         return 0;
@@ -202,11 +202,11 @@ static int udp_register_hook_locked(void)
     g_udp_kp.pre_handler = udp_rcv_one_pre;
     ret = register_kprobe(&g_udp_kp);
     if (ret) {
-        dfm_warn("register udp_queue_rcv_one_skb failed: %d\n", ret);
+        pr_warn("register udp_queue_rcv_one_skb failed: %d\n", ret);
         return ret;
     }
     g_udp_hooked = true;
-    dfm_info("downlink probe ready\n");
+    pr_info("downlink probe ready\n");
     return 0;
 }
 
@@ -241,19 +241,9 @@ static int udp_ensure_ring(void)
         g_udp_ring[i] = &pool[i];
     for (i = 0; i < UDP_CAP_READ_MAX; i++)
         g_udp_read_slots[i] = &pool[UDP_CAP_RING + i];
-    /* The probe indexes this with smp_processor_id() and the init loop stores
-     * by raw cpu id, so cover every possible id (nr_cpu_ids), not only the
-     * contiguous num_possible_cpus() range. */
-    g_udp_scratch = kvzalloc(sizeof(*g_udp_scratch) * nr_cpu_ids,
-                             GFP_KERNEL);
-    if (!g_udp_scratch) {
-        vfree(stage);
-        vfree(pool);
-        return -ENOMEM;
-    }
     i = UDP_CAP_RING + UDP_CAP_READ_MAX;
     for_each_possible_cpu(cpu)
-        g_udp_scratch[cpu] = &pool[i++];
+        per_cpu(g_udp_scratch, cpu) = &pool[i++];
     g_udp_stage = stage;
     g_udp_pool = pool;
     return 0;
@@ -365,16 +355,12 @@ failed:
 static __nocfi struct file *udp_get_task_file(struct task_struct *task,
                                              unsigned int fd)
 {
-    return dfm_fget_task ? dfm_fget_task(task, fd) : NULL;
+    return g_udp_get_task_file(task, fd);
 }
 
 static __nocfi struct socket *udp_file_socket(struct file *file)
 {
-    int socket_error = 0;
-
-    if (!dfm_sock_from_file)
-        return NULL;
-    return (struct socket *)dfm_sock_from_file(file, &socket_error);
+    return g_udp_file_socket(file);
 }
 
 long udp_capture_bind_fd(void __user *arg)
@@ -410,7 +396,11 @@ long udp_capture_bind_fd(void __user *arg)
         ret = -ESRCH;
         goto failed;
     }
-    if (!dfm_fget_task || !dfm_sock_from_file) {
+    if (!g_udp_get_task_file)
+        g_udp_get_task_file = (void *)kallsyms_lookup_name("fget_task");
+    if (!g_udp_file_socket)
+        g_udp_file_socket = (void *)kallsyms_lookup_name("sock_from_file");
+    if (!g_udp_get_task_file || !g_udp_file_socket) {
         ret = -EOPNOTSUPP;
         goto failed;
     }
@@ -580,10 +570,8 @@ void udp_capture_exit(void)
     udp_stop_locked();
     vfree(g_udp_pool);
     vfree(g_udp_stage);
-    kvfree(g_udp_scratch);
     g_udp_pool = NULL;
     g_udp_stage = NULL;
-    g_udp_scratch = NULL;
     mutex_unlock(&g_udp_read_lock);
     mutex_unlock(&g_udp_init_lock);
 }

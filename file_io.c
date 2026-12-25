@@ -1,5 +1,4 @@
-#define pr_fmt(fmt) fmt
-#include "dfm_log.h"
+#define pr_fmt(fmt) KBUILD_MODNAME ": file_io: " fmt
 
 #include <linux/cred.h>
 #include <linux/err.h>
@@ -18,7 +17,6 @@
 
 #include "abi.h"
 #include "file_io.h"
-#include "compat.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 MODULE_IMPORT_NS("VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
@@ -171,13 +169,6 @@ long dfm_file_read(void __user *arg)
         return -ENOMEM;
 
     mutex_lock(&g_file_io_lock);
-    /* Authoritative check under the same lock dfm_file_io_exit() uses, so
-     * override_creds() can never be handed a NULL/freed cred. */
-    if (!g_file_cred) {
-        mutex_unlock(&g_file_io_lock);
-        kfree(buffer);
-        return -ENODEV;
-    }
     old_cred = override_creds(g_file_cred);
     if (model_path) {
         ret = validate_model_directory();
@@ -274,11 +265,6 @@ long dfm_file_write(void __user *arg)
     }
 
     mutex_lock(&g_file_io_lock);
-    if (!g_file_cred) {
-        mutex_unlock(&g_file_io_lock);
-        kfree(buffer);
-        return -ENODEV;
-    }
     old_cred = override_creds(g_file_cred);
     file = open_config_file(req.path, open_flags);
     if (IS_ERR(file)) {
@@ -335,11 +321,6 @@ int dfm_file_io_init(void)
     const char *secctx = "u:r:ksu:s0";
     int ret;
 
-    if (!dfm_set_security_override_from_ctx || !dfm_override_creds ||
-        !dfm_revert_creds || !dfm_kernel_read || !dfm_kernel_write ||
-        !dfm_filp_open)
-        return -EOPNOTSUPP;
-
     cred = prepare_kernel_cred(&init_task);
     if (!cred)
         return -ENOMEM;
@@ -357,28 +338,18 @@ int dfm_file_io_init(void)
         ret = set_security_override_from_ctx(cred, secctx);
     }
     if (ret) {
-        /* -EINVAL only means none of the ksu/magisk/su domains exist, which is
-         * normal on ROMs without them; do not log that expectation. */
-        if (ret != -EINVAL)
-            dfm_err("failed to set file I/O context %s: %d\n", secctx, ret);
-        put_cred(cred);
-        /* Do not fail module load: the context domains below only exist on
-         * KernelSU/Magisk/su ROMs. Keep file I/O disabled (g_file_cred stays
-         * NULL, its ioctls return -ENODEV) and let everything else load. */
-        return 0;
+        pr_err("failed to set file I/O context %s: %d\n", secctx, ret);
     }
 
     g_file_cred = cred;
-    dfm_info("file I/O context: %s\n", secctx);
+    pr_info("file I/O context: %s\n", secctx);
     return 0;
 }
 
 void dfm_file_io_exit(void)
 {
-    mutex_lock(&g_file_io_lock);
     if (g_file_cred) {
         put_cred(g_file_cred);
         g_file_cred = NULL;
     }
-    mutex_unlock(&g_file_io_lock);
 }
