@@ -14,6 +14,7 @@
 #include <linux/types.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
+#include <linux/version.h>
 
 #include "abi.h"
 #include "touch_v2.h"
@@ -919,9 +920,14 @@ long touch_v2_init(void)
 
     mutex_lock(&g_touch_v2_init_lock);
     if (!g_touch_v2_pace_timer_initialized) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+        hrtimer_setup(&g_touch_v2_pace_timer, touch_v2_pace_fn,
+                      CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
+#else
         hrtimer_init(&g_touch_v2_pace_timer, CLOCK_MONOTONIC,
                      HRTIMER_MODE_ABS);
         g_touch_v2_pace_timer.function = touch_v2_pace_fn;
+#endif
         g_touch_v2_pace_armed = false;
         g_touch_v2_pace_down = false;
         g_touch_v2_frame_seen = false;

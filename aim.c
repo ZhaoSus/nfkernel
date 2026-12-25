@@ -292,8 +292,6 @@ static bool aim_part_point(const struct aim_target *target, unsigned int part,
 static long aim_inject_locked(unsigned int backend, int slot,
                               int raw_x, int raw_y, int down)
 {
-    long ret;
-
     if (backend == AIM_BACKEND_V1)
         return touch_inject(slot, raw_x, raw_y, down);
     if (backend != AIM_BACKEND_V2)
