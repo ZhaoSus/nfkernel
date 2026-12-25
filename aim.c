@@ -38,7 +38,6 @@
 long touch_inject(int slot, int x, int y, int down);
 bool touch_get_panel_range(int *xmin, int *xmax, int *ymin, int *ymax);
 long touch_v2_inject(int slot, int x, int y, int down);
-void touch_v2_kick(void);
 bool touch_v2_panel_range(int *xmin, int *xmax, int *ymin, int *ymax);
 
 #define AIM_THREAD_NAME        "kworker/u16:1"
@@ -300,11 +299,9 @@ static long aim_inject_locked(unsigned int backend, int slot,
     if (backend != AIM_BACKEND_V2)
         return -EINVAL;
 
-    ret = touch_v2_inject(slot, raw_x, raw_y, down);
-    /* 事件池只在真实 SYN_REPORT 或 kick 时下发；没有真实触摸帧时靠 kick
-     * 把池刷给触摸屏驱动，否则虚拟手指只会停在上一帧。 */
-    touch_v2_kick();
-    return ret;
+    /* DOWN只更新邮箱；touch_v2 内部按学到的面板周期加速，以最新坐标下发。
+     * UP会立即排入并下发抬起帧，不依赖下一次真实 SYN。 */
+    return touch_v2_inject(slot, raw_x, raw_y, down);
 }
 
 /*

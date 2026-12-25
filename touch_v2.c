@@ -2,7 +2,9 @@
 
 #include <linux/atomic.h>
 #include <linux/errno.h>
+#include <linux/hrtimer.h>
 #include <linux/input.h>
+#include <linux/ktime.h>
 #include <linux/kprobes.h>
 #include <linux/mutex.h>
 #include <linux/random.h>
@@ -76,6 +78,27 @@ static DEFINE_SPINLOCK(g_touch_v2_pool_lock);
 static struct touch_v2_cached_event
     g_touch_v2_events[TOUCH_V2_MAX_EVENTS];
 static unsigned int g_touch_v2_event_count;
+
+/*
+ * Paced V2 mailbox.  aim.c runs at its own sampling rate, which is not the
+ * touch panel's frame clock.  Instead of injecting one synthetic frame per
+ * aim tick (and another whenever a real SYN happens to arrive), keep only the
+ * newest requested finger state here and materialise it on a timer paced by
+ * the cadence learned from real SYN_REPORT frames.  The timer touches only
+ * the cached panel and never reads or writes game memory.
+ */
+static struct hrtimer g_touch_v2_pace_timer;
+static bool g_touch_v2_pace_timer_initialized;
+static bool g_touch_v2_pace_armed;
+static bool g_touch_v2_pace_down;
+static int g_touch_v2_pace_slot;
+static int g_touch_v2_pace_x;
+static int g_touch_v2_pace_y;
+static bool g_touch_v2_frame_seen;
+static ktime_t g_touch_v2_frame_last;
+static u64 g_touch_v2_frame_period_ns = 8ULL * NSEC_PER_MSEC;
+
+static enum hrtimer_restart touch_v2_pace_fn(struct hrtimer *timer);
 
 /* Logical (caller) slot -> physical MT slot, and the reverse owner. */
 static int g_touch_v2_map[TOUCH_V2_MAX_SLOTS];
@@ -182,6 +205,7 @@ static void touch_v2_reset_slots_locked(void)
     int i;
 
     g_touch_v2_event_count = 0;
+    g_touch_v2_pace_down = false;
     for (i = 0; i < TOUCH_V2_MAX_SLOTS; ++i) {
         g_touch_v2_map[i] = -1;
         g_touch_v2_owner[i] = -1;
@@ -680,6 +704,91 @@ static void touch_v2_emit_batch_locked(struct input_dev *dev, bool close_frame)
         input_event(dev, EV_SYN, SYN_REPORT, 0);
 }
 
+/* Learn the panel's real frame cadence without letting idle gaps pollute the
+ * estimate.  Runs in process/softirq context under g_touch_v2_pool_lock for
+ * every genuine SYN_REPORT of the bound panel (never our own synthetic one:
+ * touch_v2_handle_real() already filters is_injecting()). */
+static void touch_v2_note_real_frame_locked(void)
+{
+    ktime_t now = ktime_get();
+
+    if (g_touch_v2_frame_seen) {
+        u64 delta = (u64)ktime_to_ns(ktime_sub(now, g_touch_v2_frame_last));
+
+        if (delta >= NSEC_PER_MSEC / 2 && delta <= 50ULL * NSEC_PER_MSEC) {
+            u64 period = g_touch_v2_frame_period_ns;
+
+            period = period - period / 4 + delta / 4;
+            if (period < 2ULL * NSEC_PER_MSEC)
+                period = 2ULL * NSEC_PER_MSEC;
+            if (period > 20ULL * NSEC_PER_MSEC)
+                period = 20ULL * NSEC_PER_MSEC;
+            g_touch_v2_frame_period_ns = period;
+        }
+    }
+    g_touch_v2_frame_last = now;
+    g_touch_v2_frame_seen = true;
+}
+
+/* First deadline: align to the next predicted panel boundary when we have a
+ * recent real frame, otherwise start one period from now. */
+static ktime_t touch_v2_next_pace_expiry_locked(void)
+{
+    ktime_t now = ktime_get();
+    ktime_t period = ns_to_ktime(g_touch_v2_frame_period_ns);
+    ktime_t fallback = ktime_add(now, period);
+
+    if (g_touch_v2_frame_seen) {
+        ktime_t boundary = ktime_add(g_touch_v2_frame_last, period);
+
+        if (ktime_after(boundary, now) && ktime_before(boundary, fallback))
+            return boundary;
+    }
+    return fallback;
+}
+
+static enum hrtimer_restart touch_v2_pace_fn(struct hrtimer *timer)
+{
+    enum hrtimer_restart ret = HRTIMER_NORESTART;
+    unsigned long flags;
+    struct input_dev *dev;
+
+    if (!READ_ONCE(g_touch_v2_initialized))
+        return HRTIMER_NORESTART;
+
+    spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
+    dev = g_touch_v2_panel_dev;
+    if (!g_touch_v2_pace_down || !dev ||
+        !READ_ONCE(g_touch_v2_initialized)) {
+        g_touch_v2_pace_armed = false;
+        goto out;
+    }
+    if (atomic_cmpxchg(&g_touch_v2_draining, 0, 1) != 0) {
+        /* A real frame flush owns emission right now; keep the mailbox
+         * pending and retry on the next panel period. */
+        hrtimer_forward_now(timer, ns_to_ktime(g_touch_v2_frame_period_ns));
+        ret = HRTIMER_RESTART;
+        goto out;
+    }
+
+    WRITE_ONCE(g_touch_v2_emit_cpu, raw_smp_processor_id());
+    touch_v2_queue_down_locked(g_touch_v2_pace_slot,
+                               g_touch_v2_pace_x, g_touch_v2_pace_y);
+    touch_v2_emit_batch_locked(dev, true);
+    atomic_set(&g_touch_v2_draining, 0);
+    WRITE_ONCE(g_touch_v2_emit_cpu, -1);
+
+    if (g_touch_v2_pace_down) {
+        hrtimer_forward_now(timer, ns_to_ktime(g_touch_v2_frame_period_ns));
+        ret = HRTIMER_RESTART;
+    } else {
+        g_touch_v2_pace_armed = false;
+    }
+out:
+    spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
+    return ret;
+}
+
 static void touch_v2_flush_on_sync(struct input_dev *dev)
 {
     unsigned long flags;
@@ -693,6 +802,7 @@ static void touch_v2_flush_on_sync(struct input_dev *dev)
     WRITE_ONCE(g_touch_v2_emit_cpu, raw_smp_processor_id());
 
     spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
+    touch_v2_note_real_frame_locked();
     if (g_touch_v2_event_count)
         touch_v2_emit_batch_locked(dev, false);
     spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
@@ -808,6 +918,16 @@ long touch_v2_init(void)
     int ret;
 
     mutex_lock(&g_touch_v2_init_lock);
+    if (!g_touch_v2_pace_timer_initialized) {
+        hrtimer_init(&g_touch_v2_pace_timer, CLOCK_MONOTONIC,
+                     HRTIMER_MODE_ABS);
+        g_touch_v2_pace_timer.function = touch_v2_pace_fn;
+        g_touch_v2_pace_armed = false;
+        g_touch_v2_pace_down = false;
+        g_touch_v2_frame_seen = false;
+        g_touch_v2_frame_period_ns = 8ULL * NSEC_PER_MSEC;
+        g_touch_v2_pace_timer_initialized = true;
+    }
     if (!g_touch_v2_work_initialized) {
         INIT_WORK(&g_touch_v2_put_work, touch_v2_put_workfn);
         g_touch_v2_work_initialized = true;
@@ -868,8 +988,15 @@ void touch_v2_release_all(void)
     int i;
 
     spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
+    g_touch_v2_pace_down = false;
     for (i = 0; i < TOUCH_V2_MAX_SLOTS; ++i)
         touch_v2_queue_up_locked(i);
+    spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
+
+    if (g_touch_v2_pace_timer_initialized)
+        hrtimer_cancel(&g_touch_v2_pace_timer);
+    spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
+    g_touch_v2_pace_armed = false;
     spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
 
     /* Deliver the ups now: with no real touch frame there is no SYN_REPORT
@@ -899,22 +1026,44 @@ bool touch_v2_has_pending_events(void)
 }
 
 /* aim.c injects a virtual touch from process context without going through
- * userspace memory copies.  Uninitialised pool returns -EAGAIN. */
+ * userspace memory copies.  Uninitialised pool returns -EAGAIN.
+ *
+ * Down: update the latest desired finger state and arm the paced mailbox;
+ * the hrtimer emits one frame per learned panel period with the newest x/y.
+ * Up: cancel the mailbox, queue the real tracking-id release immediately and
+ * deliver it now (there may be no later real frame to flush it). */
 long touch_v2_inject(int slot, int x, int y, int down)
 {
     unsigned long flags;
 
-    if (!READ_ONCE(g_touch_v2_initialized))
+    if (!READ_ONCE(g_touch_v2_initialized) ||
+        !READ_ONCE(g_touch_v2_pace_timer_initialized))
         return -EAGAIN;
     if (slot < 0 || slot >= TOUCH_V2_MAX_SLOTS)
         return -EINVAL;
 
     spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
-    if (down)
-        touch_v2_queue_down_locked(slot, x, y);
-    else
+    if (down) {
+        g_touch_v2_pace_down = true;
+        g_touch_v2_pace_slot = slot;
+        g_touch_v2_pace_x = x;
+        g_touch_v2_pace_y = y;
+        if (!g_touch_v2_pace_armed && g_touch_v2_panel_dev) {
+            g_touch_v2_pace_armed = true;
+            hrtimer_start(&g_touch_v2_pace_timer,
+                          touch_v2_next_pace_expiry_locked(),
+                          HRTIMER_MODE_ABS);
+        }
+    } else {
+        g_touch_v2_pace_down = false;
         touch_v2_queue_up_locked(slot);
+        if (g_touch_v2_pace_armed &&
+            hrtimer_try_to_cancel(&g_touch_v2_pace_timer) >= 0)
+            g_touch_v2_pace_armed = false;
+    }
     spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
+    if (!down)
+        touch_v2_kick();
     return 0;
 }
 
@@ -938,8 +1087,13 @@ void touch_v2_kick(void)
 
     /* Events emitted by input_event() below bypass our own pre-handlers and
      * are tagged synthetic for the kinput probe as well. */
+    if (atomic_cmpxchg(&g_touch_v2_draining, 0, 1) != 0) {
+        /* A flush on another CPU already owns emission and will drain the
+         * same pool under this lock. */
+        spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
+        return;
+    }
     WRITE_ONCE(g_touch_v2_emit_cpu, raw_smp_processor_id());
-    atomic_set(&g_touch_v2_draining, 1);
     touch_v2_emit_batch_locked(dev, true);
     atomic_set(&g_touch_v2_draining, 0);
     WRITE_ONCE(g_touch_v2_emit_cpu, -1);
@@ -982,6 +1136,8 @@ void touch_v2_exit(void)
     unsigned long flags;
 
     WRITE_ONCE(g_touch_v2_initialized, false);
+    if (g_touch_v2_pace_timer_initialized)
+        hrtimer_cancel(&g_touch_v2_pace_timer);
 
     mutex_lock(&g_touch_v2_init_lock);
     if (g_touch_v2_input_inject_event_registered) {
@@ -998,6 +1154,8 @@ void touch_v2_exit(void)
         cancel_work_sync(&g_touch_v2_put_work);
 
     spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
+    g_touch_v2_pace_down = false;
+    g_touch_v2_pace_armed = false;
     touch_v2_reset_slots_locked();
     memset(&g_touch_v2_stat_pressure, 0, sizeof(g_touch_v2_stat_pressure));
     memset(&g_touch_v2_stat_major, 0, sizeof(g_touch_v2_stat_major));

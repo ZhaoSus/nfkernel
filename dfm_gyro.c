@@ -111,6 +111,10 @@ static u32 dfm_gyro_sample_count;
 #define DFM_GYRO_DIRECT_MAX_RANGES	32
 #define DFM_GYRO_DIRECT_MAX_BYTES	(256u * 1024u)
 #define DFM_GYRO_DIRECT_INTERVAL_MS	8
+/* Give the normal read/recvmsg path one short window to prove itself.  Only
+ * when it produces no rewrite at all do we start the 8ms shared-memory scan. */
+#define DFM_GYRO_FALLBACK_GRACE_MS	500u
+#define DFM_GYRO_FALLBACK_RETRY_MS	2000u
 
 struct dfm_gyro_direct_range {
 	unsigned long start;
@@ -132,10 +136,13 @@ static atomic64_t dfm_gyro_direct_events = ATOMIC64_INIT(0);
 static unsigned int dfm_gyro_direct_fail_streak;
 static unsigned int dfm_gyro_direct_idle_scans;
 static u64 dfm_gyro_direct_last_ts;
-static unsigned long dfm_gyro_direct_retry_after;
+static atomic64_t dfm_gyro_primary_mark = ATOMIC64_INIT(0);
+static atomic64_t dfm_gyro_direct_mark = ATOMIC64_INIT(0);
+static struct delayed_work dfm_gyro_fallback_work;
 
 static void dfm_gyro_direct_work_fn(struct work_struct *work);
 static void dfm_gyro_direct_release_resources(void);
+static void dfm_gyro_fallback_work_fn(struct work_struct *work);
 
 static struct kretprobe dfm_gyro_probes[3];
 
@@ -429,6 +436,15 @@ static void dfm_gyro_direct_work_fn(struct work_struct *work)
 		return;
 	if (!dfm_gyro_direct_task)
 		return;
+	/* If the normal syscall path produced a rewrite after this speculative
+	 * fallback was started, the primary path is alive: stop scanning and
+	 * retire the task reference/buffer so it can take over exclusively. */
+	if (atomic64_read(&dfm_gyro_rewritten) !=
+	    atomic64_read(&dfm_gyro_direct_mark)) {
+		WRITE_ONCE(dfm_gyro_direct_active, false);
+		dfm_gyro_direct_release_resources();
+		return;
+	}
 	/* mem_read_kernel()/mem_write_kernel() resolve the target by numeric
 	 * tgid.  Once this task exits, that pid may be reused by an unrelated
 	 * process and the next scan would touch its memory at our old address.
@@ -531,7 +547,6 @@ static void dfm_gyro_direct_stop(void)
 	WRITE_ONCE(dfm_gyro_direct_active, false);
 	cancel_delayed_work_sync(&dfm_gyro_direct_work);
 	dfm_gyro_direct_release_resources();
-	WRITE_ONCE(dfm_gyro_direct_retry_after, 0);
 }
 
 static int dfm_gyro_direct_start(pid_t tgid)
@@ -574,10 +589,68 @@ static int dfm_gyro_direct_start(pid_t tgid)
 	dfm_gyro_direct_fail_streak = 0;
 	dfm_gyro_direct_idle_scans = 0;
 	dfm_gyro_direct_last_ts = 0;
+	atomic64_set(&dfm_gyro_direct_mark, atomic64_read(&dfm_gyro_rewritten));
 	WRITE_ONCE(dfm_gyro_direct_active, true);
 	schedule_delayed_work(&dfm_gyro_direct_work,
 			      msecs_to_jiffies(DFM_GYRO_DIRECT_INTERVAL_MS));
 	return 0;
+}
+
+/*
+ * Delayed, low-frequency watchdog for the shared-memory fallback.
+ *
+ * Primary path: kretprobe on the sensor read/recvmsg syscalls.  When it is
+ * active (rewritten advances) no fallback work is queued and no game memory
+ * is scanned.  If it produced nothing during the grace window, the old
+ * SensorDirectChannel scanner is started; while that fallback owns delivery
+ * this watchdog only re-checks every 2s.  A later primary rewrite makes
+ * dfm_gyro_direct_work_fn() retire the scanner immediately.
+ *
+ * We must never take dfm_gyro_lock with a plain lock here: disable/remove
+ * holds it while cancel_delayed_work_sync() waits for this callback.
+ */
+static void dfm_gyro_fallback_work_fn(struct work_struct *work)
+{
+	s64 now;
+
+	(void)work;
+	if (!mutex_trylock(&dfm_gyro_lock))
+		return;
+	if (!READ_ONCE(dfm_gyro_enabled) ||
+	    !READ_ONCE(dfm_gyro_registered) ||
+	    !dfm_gyro_target_alive(READ_ONCE(dfm_gyro_target_task)))
+		goto out_unlock;
+
+	now = atomic64_read(&dfm_gyro_rewritten);
+	if (now != atomic64_read(&dfm_gyro_primary_mark)) {
+		/* Main path delivered at least one rewrite since enable: confirm it
+		 * and stop the watchdog.  Any speculative direct worker sees the
+		 * same counter difference and retires itself. */
+		atomic64_set(&dfm_gyro_primary_mark, now);
+		goto out_unlock;
+	}
+
+	if (!READ_ONCE(dfm_gyro_direct_active))
+		(void)dfm_gyro_direct_start(READ_ONCE(dfm_gyro_tgid));
+
+	if (READ_ONCE(dfm_gyro_enabled) && READ_ONCE(dfm_gyro_registered) &&
+	    atomic64_read(&dfm_gyro_rewritten) == now)
+		mod_delayed_work(system_wq, &dfm_gyro_fallback_work,
+				 msecs_to_jiffies(DFM_GYRO_FALLBACK_RETRY_MS));
+out_unlock:
+	mutex_unlock(&dfm_gyro_lock);
+}
+
+static void dfm_gyro_fallback_start_locked(void)
+{
+	atomic64_set(&dfm_gyro_primary_mark, atomic64_read(&dfm_gyro_rewritten));
+	mod_delayed_work(system_wq, &dfm_gyro_fallback_work,
+			 msecs_to_jiffies(DFM_GYRO_FALLBACK_GRACE_MS));
+}
+
+static void dfm_gyro_fallback_stop_locked(void)
+{
+	cancel_delayed_work_sync(&dfm_gyro_fallback_work);
 }
 
 static int dfm_gyro_read32(struct iovec *iov, unsigned int n,
@@ -865,6 +938,7 @@ int dfm_gyro_init(void)
 {
 	mutex_init(&dfm_gyro_lock);
 	INIT_DELAYED_WORK(&dfm_gyro_direct_work, dfm_gyro_direct_work_fn);
+	INIT_DELAYED_WORK(&dfm_gyro_fallback_work, dfm_gyro_fallback_work_fn);
 	dfm_gyro_direct_task = NULL;
 	dfm_gyro_direct_buf = NULL;
 	dfm_gyro_direct_base = 0;
@@ -874,7 +948,8 @@ int dfm_gyro_init(void)
 	dfm_gyro_direct_fail_streak = 0;
 	dfm_gyro_direct_idle_scans = 0;
 	dfm_gyro_direct_last_ts = 0;
-	WRITE_ONCE(dfm_gyro_direct_retry_after, 0);
+	atomic64_set(&dfm_gyro_primary_mark, 0);
+	atomic64_set(&dfm_gyro_direct_mark, 0);
 	WRITE_ONCE(dfm_gyro_direct_active, false);
 	atomic64_set(&dfm_gyro_direct_events, 0);
 	atomic64_set(&dfm_gyro_direct_writes, 0);
@@ -895,6 +970,7 @@ void dfm_gyro_exit(void)
 {
 	mutex_lock(&dfm_gyro_lock);
 	WRITE_ONCE(dfm_gyro_enabled, false);
+	dfm_gyro_fallback_stop_locked();
 	dfm_gyro_direct_stop();
 	dfm_gyro_unregister_locked();
 	{
@@ -938,13 +1014,6 @@ long dfm_gyro_ioctl(void __user *arg)
 		if (same_target) {
 			WRITE_ONCE(dfm_gyro_x_bits, req.x_bits);
 			WRITE_ONCE(dfm_gyro_y_bits, req.y_bits);
-			if (!READ_ONCE(dfm_gyro_direct_active) &&
-			    time_after_eq(jiffies,
-					  READ_ONCE(dfm_gyro_direct_retry_after))) {
-				if (dfm_gyro_direct_start(req.pid))
-					WRITE_ONCE(dfm_gyro_direct_retry_after,
-						   jiffies + msecs_to_jiffies(2000));
-			}
 			break;
 		}
 		{
@@ -958,6 +1027,7 @@ long dfm_gyro_ioctl(void __user *arg)
 			}
 			WRITE_ONCE(dfm_gyro_x_bits, req.x_bits);
 			WRITE_ONCE(dfm_gyro_y_bits, req.y_bits);
+			dfm_gyro_fallback_stop_locked();
 			dfm_gyro_direct_stop();
 			previous = READ_ONCE(dfm_gyro_target_task);
 			WRITE_ONCE(dfm_gyro_target_task, replacement);
@@ -972,7 +1042,7 @@ long dfm_gyro_ioctl(void __user *arg)
 		if (ret)
 			WRITE_ONCE(dfm_gyro_enabled, false);
 		if (!ret)
-			(void)dfm_gyro_direct_start(req.pid);
+			dfm_gyro_fallback_start_locked();
 		break;
 	case DFM_GYRO_CMD_ENABLE:
 		if (READ_ONCE(dfm_gyro_tgid) <= 0) {
@@ -984,14 +1054,17 @@ long dfm_gyro_ioctl(void __user *arg)
 		if (ret)
 			WRITE_ONCE(dfm_gyro_enabled, false);
 		if (!ret)
-			(void)dfm_gyro_direct_start(READ_ONCE(dfm_gyro_tgid));
+			dfm_gyro_fallback_start_locked();
 		break;
 	case DFM_GYRO_CMD_DISABLE:
 		WRITE_ONCE(dfm_gyro_enabled, false);
+		dfm_gyro_fallback_stop_locked();
 		dfm_gyro_direct_stop();
+		dfm_gyro_unregister_locked();
 		break;
 	case DFM_GYRO_CMD_REMOVE:
 		WRITE_ONCE(dfm_gyro_enabled, false);
+		dfm_gyro_fallback_stop_locked();
 		dfm_gyro_direct_stop();
 		dfm_gyro_unregister_locked();
 		WRITE_ONCE(dfm_gyro_tgid, 0);

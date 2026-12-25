@@ -653,9 +653,9 @@ static int __init mod_init(void)
     /* dfm-only gyro feature; not part of the enenkernel ABI. */
     (void)dfm_gyro_init();
 
-    /* 输入捕获探针是可选功能：注册失败会影响用户态读触摸/音量键，但不
-     * 影响内存读写、触摸注入等主功能，不能因此让整个驱动加载失败。 */
-    (void)kinput_init();
+    /* 输入捕获探针改为按需加载：只有用户态第一次 KINPUT_IOC_STATE 才由
+     * kinput_state_ioctl() 懒注册。未使用菜单输入捕获时不挂 input_event
+     * kprobe，减少加载后的全局输入热路径开销。 */
 
     return 0;
 }
