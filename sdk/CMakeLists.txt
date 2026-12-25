@@ -46,7 +46,7 @@ if(ZSKERNEL_BUILD_EXAMPLE)
     install(TARGETS dfm_example RUNTIME DESTINATION bin)
 endif()
 
-# Self-contained loader: all eight modules are embedded (zlib + XOR) at build
+# Self-contained loader: all six modules are embedded (zlib + XOR) at build
 # time, loaded through memfd + finit_module so no .ko ever touches the disk.
 option(ZSKERNEL_BUILD_NATIVE_LOADER "Build the self-contained ZSLoaderDriver" OFF)
 set(ZSKERNEL_EMBEDDED_HEADER "" CACHE STRING "Directory holding dfm_native_modules.h")

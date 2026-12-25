@@ -354,6 +354,10 @@ static int kinput_input_event_pre(struct kprobe *p, struct pt_regs *regs)
             return 0;
         spin_lock_irqsave(&g_kinput_lock, flags);
         memset(g_kinput_work.fingers, 0, sizeof(g_kinput_work.fingers));
+        /* Drop stale coordinate-valid bits too: after SYN_DROPPED a resync
+         * frame may report BTN_TOUCH before ABS_X/Y, and keeping the old
+         * coord_seen bit would publish a phantom (0,0) tap. */
+        memset(g_kinput_coord_seen, 0, sizeof(g_kinput_coord_seen));
         g_kinput_work.finger_count = 0;
         g_kinput_cur_slot = 0;
         g_kinput_dirty = true;

@@ -17,8 +17,10 @@ permissions:
   contents: write
 
 concurrency:
-  group: zskernel-loader-only-${{ github.ref }}
-  cancel-in-progress: true
+  # Shared with build-kernel.yml: serialize the two publishers instead of
+  # letting one delete the other's freshly published release.
+  group: zskernel-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   loader:

@@ -72,6 +72,26 @@ static struct mutex dfm_gyro_lock;
 static bool dfm_gyro_registered;
 static bool dfm_gyro_enabled;
 static pid_t dfm_gyro_tgid;
+/* Reference to the task selected by SET.  Numeric tgids are recycled; pointer
+ * identity against this held task (the ref prevents task_struct reuse) keeps
+ * the kretprobe from rewriting a different process that later gets the pid. */
+static struct task_struct *dfm_gyro_target_task;
+
+static bool dfm_gyro_target_alive(const struct task_struct *task)
+{
+	if (!task)
+		return false;
+	return pid_alive(task) &&
+	       !(READ_ONCE(task->flags) & PF_EXITING) &&
+	       !READ_ONCE(task->exit_state);
+}
+
+static bool dfm_gyro_target_is_current(void)
+{
+	struct task_struct *target = READ_ONCE(dfm_gyro_target_task);
+
+	return target && current->group_leader == target;
+}
 static u32 dfm_gyro_x_bits;
 static u32 dfm_gyro_y_bits;
 static atomic64_t dfm_gyro_processed = ATOMIC64_INIT(0);
@@ -730,8 +750,7 @@ static int dfm_gyro_entry(struct kretprobe_instance *ri, struct pt_regs *regs,
 	if (!READ_ONCE(dfm_gyro_enabled) || !READ_ONCE(dfm_gyro_registered))
 		return 1;
 
-	if (READ_ONCE(dfm_gyro_tgid) > 0 &&
-	    current->tgid != READ_ONCE(dfm_gyro_tgid))
+	if (!dfm_gyro_target_is_current())
 		return 1;
 
 	ur = (struct pt_regs *)regs->regs[0];
@@ -799,9 +818,9 @@ static int dfm_gyro_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 	/* DISABLE may race an in-flight syscall; don't rewrite after disable. */
 	if (!READ_ONCE(dfm_gyro_enabled))
 		return 0;
-	/* Do not rewrite the old target's buffer after a target switch. */
-	if (READ_ONCE(dfm_gyro_tgid) > 0 &&
-	    ctx->tgid != READ_ONCE(dfm_gyro_tgid))
+	/* Do not rewrite the old target's buffer after a target switch, nor a
+	 * recycled pid that now belongs to an unrelated process. */
+	if (!dfm_gyro_target_is_current())
 		return 0;
 	total = (unsigned long)ret;
 
@@ -893,6 +912,7 @@ int dfm_gyro_init(void)
 	dfm_gyro_registered = false;
 	dfm_gyro_enabled = false;
 	dfm_gyro_tgid = 0;
+	WRITE_ONCE(dfm_gyro_target_task, NULL);
 	atomic64_set(&dfm_gyro_processed, 0);
 	atomic64_set(&dfm_gyro_rewritten, 0);
 	atomic64_set(&dfm_gyro_entries, 0);
@@ -908,6 +928,13 @@ void dfm_gyro_exit(void)
 	WRITE_ONCE(dfm_gyro_enabled, false);
 	dfm_gyro_direct_stop();
 	dfm_gyro_unregister_locked();
+	{
+		struct task_struct *target = READ_ONCE(dfm_gyro_target_task);
+
+		WRITE_ONCE(dfm_gyro_target_task, NULL);
+		if (target)
+			put_task_struct(target);
+	}
 	mutex_unlock(&dfm_gyro_lock);
 	mutex_destroy(&dfm_gyro_lock);
 }
@@ -937,15 +964,32 @@ long dfm_gyro_ioctl(void __user *arg)
 		 * otherwise every update would cancel and rescan the queue. */
 		same_target = READ_ONCE(dfm_gyro_tgid) == req.pid &&
 			      READ_ONCE(dfm_gyro_enabled) &&
-			      READ_ONCE(dfm_gyro_registered);
-		WRITE_ONCE(dfm_gyro_x_bits, req.x_bits);
-		WRITE_ONCE(dfm_gyro_y_bits, req.y_bits);
+			      READ_ONCE(dfm_gyro_registered) &&
+			      dfm_gyro_target_alive(READ_ONCE(dfm_gyro_target_task));
 		if (same_target) {
+			WRITE_ONCE(dfm_gyro_x_bits, req.x_bits);
+			WRITE_ONCE(dfm_gyro_y_bits, req.y_bits);
 			if (!READ_ONCE(dfm_gyro_direct_active))
 				(void)dfm_gyro_direct_start(req.pid);
 			break;
 		}
-		dfm_gyro_direct_stop();
+		{
+			struct task_struct *replacement =
+				dfm_gyro_direct_get_task(req.pid);
+			struct task_struct *previous;
+
+			if (!replacement) {
+				ret = -ESRCH;
+				break;
+			}
+			WRITE_ONCE(dfm_gyro_x_bits, req.x_bits);
+			WRITE_ONCE(dfm_gyro_y_bits, req.y_bits);
+			dfm_gyro_direct_stop();
+			previous = READ_ONCE(dfm_gyro_target_task);
+			WRITE_ONCE(dfm_gyro_target_task, replacement);
+			if (previous)
+				put_task_struct(previous);
+		}
 		WRITE_ONCE(dfm_gyro_tgid, req.pid);
 		WRITE_ONCE(dfm_gyro_sample_count, 0);
 		memset(dfm_gyro_samples, 0, sizeof(dfm_gyro_samples));
@@ -977,6 +1021,13 @@ long dfm_gyro_ioctl(void __user *arg)
 		dfm_gyro_direct_stop();
 		dfm_gyro_unregister_locked();
 		WRITE_ONCE(dfm_gyro_tgid, 0);
+		{
+			struct task_struct *target = READ_ONCE(dfm_gyro_target_task);
+
+			WRITE_ONCE(dfm_gyro_target_task, NULL);
+			if (target)
+				put_task_struct(target);
+		}
 		break;
 	case DFM_GYRO_CMD_QUERY:
 		break;

@@ -26,7 +26,7 @@ const char* module_filename(std::string_view release);
  * stderr and Android logcat (tag: zskernel), including in Release builds. */
 bool load_module_file(const char* path, std::string_view params = {});
 
-/* Select zs-android*.ko from this directory using uname(), then load it.
+/* Select dfm-android*.ko from this directory using uname(), then load it.
  * Version-family selection does not replace the kernel's compatibility checks.
  * Call after dfm::init() fails; never unloads/replaces an existing module. */
 bool load_module_from_directory(const char* directory, std::string_view params = {});

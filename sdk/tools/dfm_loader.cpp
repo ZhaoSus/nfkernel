@@ -274,7 +274,8 @@ static int run_mem_batch_bench(const char* target, uint64_t addr, size_t size,
                                int count, int iters)
 {
     if (size == 0 || count < 1 || count > int(MEM_BATCH_MAX_SEGS) || iters <= 0 ||
-        size * size_t(count) > MEM_BATCH_MAX_BYTES) {
+        size > size_t(MEM_BATCH_MAX_BYTES) ||
+        size_t(count) > size_t(MEM_BATCH_MAX_BYTES) / size) {
         std::fputs("usage: --mem-bench-batch PID|NAME ADDR SIZE COUNT ITERS "
                    "(COUNT <= 64, SIZE*COUNT <= 4 MiB)\n", stderr);
         return 2;

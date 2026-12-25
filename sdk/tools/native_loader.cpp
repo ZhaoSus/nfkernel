@@ -1,7 +1,7 @@
 /*
  * ZSLoaderDriver - self-contained native loader for the ZS kernel module.
  *
- * The eight per-KMI module images are embedded at build time
+ * The six per-KMI module images are embedded at build time
  * (dfm_native_modules.h) as zlib-compressed, XOR-obfuscated blobs. They are
  * decoded and SHA-256 verified in memory and loaded with memfd_create() +
  * finit_module(), so no .ko file is ever written to the filesystem and no
@@ -102,9 +102,7 @@ struct KmiTarget {
 
 static const KmiTarget kKmiTargets[] = {
     {"android12-5.10", "5.10", 12, 5, 10},
-    {"android13-5.10", "5.10", 13, 5, 10},
     {"android13-5.15", "5.15", 13, 5, 15},
-    {"android14-5.15", "5.15", 14, 5, 15},
     {"android14-6.1", "6.1", 14, 6, 1},
     {"android15-6.6", "6.6", 15, 6, 6},
     {"android16-6.12", "6.12", 16, 6, 12},
@@ -112,7 +110,7 @@ static const KmiTarget kKmiTargets[] = {
 };
 static constexpr size_t kKmiTargetCount =
     sizeof(kKmiTargets) / sizeof(kKmiTargets[0]);
-static_assert(kKmiTargetCount == 8, "exactly eight KMI targets are supported");
+static_assert(kKmiTargetCount == 6, "exactly six KMI targets are supported");
 
 /* ---- ANSI UI helpers (same layout as the old shell loader) ---- */
 
@@ -756,15 +754,24 @@ static bool dechunk(const std::string& in, std::string* out) {
         const size_t eol = in.find("\r\n", pos);
         if (eol == std::string::npos)
             return false;
+        const std::string line = in.substr(pos, eol - pos);
+        char* endptr = nullptr;
+        errno = 0;
         const unsigned long length =
-            std::strtoul(in.substr(pos, eol - pos).c_str(), nullptr, 16);
+            std::strtoul(line.c_str(), &endptr, 16);
+        if (errno != 0 || endptr == line.c_str() ||
+            (*endptr != '\0' && *endptr != ';'))
+            return false;
         pos = eol + 2;
         if (length == 0)
             return true;
-        if (pos + length > in.size())
+        if (length > in.size() - pos)
             return false;
         out->append(in, pos, length);
-        pos += length + 2;
+        pos += length;
+        if (in.size() - pos < 2 || in[pos] != '\r' || in[pos + 1] != '\n')
+            return false;
+        pos += 2;
     }
     return true;
 }
@@ -809,7 +816,7 @@ static bool parse_version(const std::string& text, int out[3]) {
             return true;
         pos = end + 1;
     }
-    return true;
+    return false;
 }
 
 static bool valid_version(const std::string& text) {
@@ -963,7 +970,7 @@ static LoadedDfmOwner detect_loaded_dfm_owner() {
         return kLoadedForeign;
     if (result == 0 || saved == EINVAL || saved == EFAULT)
         return kLoadedNfk;
-    return kLoadedNfk;
+    return kLoadedUnknown;
 }
 
 static bool prepare_module_for_unload() {
@@ -1054,8 +1061,8 @@ static int detect_kmi_index(std::string* release) {
 }
 
 /* A module may only be flashed when its kernel series matches the running
- * kernel. Android sub-schemes share the same series, so both 5.10 entries are
- * accepted on a 5.10 kernel. */
+ * kernel. Android sub-schemes share the same series; the six KMI names below
+ * cover 5.10/5.15/6.1/6.6/6.12/6.18. */
 static bool kmi_version_matches_current(const char* kmi) {
     std::string release;
     const int current = detect_kmi_index(&release);
@@ -1560,7 +1567,7 @@ static void usage(std::FILE* stream, const char* program) {
         "  %s --unload            卸载已加载的模块\n"
         "  %s --help              显示本帮助\n"
         "\n"
-        "说明: 8 个内核版本的驱动已内嵌在本可执行文件里，加载时直接以\n"
+        "说明: 6 个内核版本的驱动已内嵌在本可执行文件里，加载时直接以\n"
         "memfd + finit_module 注入内核，不会在磁盘上释放任何 .ko 文件。\n"
         "需要 root 权限；本程序是 ELF 可执行文件，直接运行（不要用 sh）。\n"
         "例如: su -c /data/local/tmp/ZSLoaderDriver.sh --auto\n"

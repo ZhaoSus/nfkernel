@@ -55,7 +55,10 @@ for kmi, series in KMIS:
     sidecar = path + ".sha256"
     if os.path.exists(sidecar):
         with open(sidecar, "r", encoding="utf-8") as handle:
-            declared = handle.read().split()[0].strip().lower()
+            tokens = handle.read().split()
+        if not tokens:
+            sys.exit("%s is empty" % sidecar)
+        declared = tokens[0].strip().lower()
         if declared != digest:
             sys.exit("%s does not match its .sha256 sidecar" % path)
     comp = zlib.compress(raw, 9)

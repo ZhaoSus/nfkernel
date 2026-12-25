@@ -522,6 +522,7 @@ namespace dfm {
         if (!out || !outCapacity || outCapacity > UDP_CAP_READ_MAX)
             return false;
         udp_cap_read_v2_req req{};
+        req.version = UDP_CAP_READ_ABI_VERSION;
         req.buf = reinterpret_cast<uint64_t>(out);
         req.max_count = outCapacity;
         g_last_ioctl_result =

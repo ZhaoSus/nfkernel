@@ -282,12 +282,12 @@ namespace loader {
 const char* module_filename(std::string_view release) {
     struct Module { const char* version; const char* filename; };
     static constexpr Module modules[] = {
-        {"6.18", "zs-android17-6.18.ko"},
-        {"6.12", "zs-android16-6.12.ko"},
-        {"6.6", "zs-android15-6.6.ko"},
-        {"6.1", "zs-android14-6.1.ko"},
-        {"5.15", "zs-android13-5.15.ko"},
-        {"5.10", "zs-android12-5.10.ko"},
+        {"6.18", "dfm-android17-6.18.ko"},
+        {"6.12", "dfm-android16-6.12.ko"},
+        {"6.6", "dfm-android15-6.6.ko"},
+        {"6.1", "dfm-android14-6.1.ko"},
+        {"5.15", "dfm-android13-5.15.ko"},
+        {"5.10", "dfm-android12-5.10.ko"},
     };
     for (const auto& module : modules) {
         if (release_matches(release, module.version))

@@ -13,8 +13,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Shared with loader-only.yml: both workflows publish the single latest
+  # release, so they must never run their publish steps concurrently.
+  group: zskernel-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
