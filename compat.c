@@ -67,9 +67,9 @@ void (*dfm_synchronize_rcu_tasks)(void);
 void (*dfm___flush_dcache_area)(void *, size_t);
 struct file *(*dfm_fget_task)(struct task_struct *, unsigned int);
 void *(*dfm_sock_from_file)(void *, void *);
-int (*dfm_init_srcu_struct)(void *);
-void (*dfm_cleanup_srcu_struct)(void *);
-void (*dfm_synchronize_srcu)(void *);
+int (*dfm_init_srcu_struct)(struct srcu_struct *);
+void (*dfm_cleanup_srcu_struct)(struct srcu_struct *);
+void (*dfm_synchronize_srcu)(struct srcu_struct *);
 dfm_access_process_vm_fn dfm_access_process_vm;
 
 /*

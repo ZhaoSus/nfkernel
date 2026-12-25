@@ -91,9 +91,14 @@ typedef int (*dfm_access_process_vm_fn)(struct task_struct *tsk,
 					unsigned long addr, void *buf,
 					int len, unsigned int gup_flags);
 extern dfm_access_process_vm_fn dfm_access_process_vm;
-extern int (*dfm_init_srcu_struct)(void *ssp);
-extern void (*dfm_cleanup_srcu_struct)(void *ssp);
-extern void (*dfm_synchronize_srcu)(void *ssp);
+struct srcu_struct;
+/* Keep the real kernel prototype: KCFI hashes the pointed-to
+ * function type, and a void * parameter hashes differently from
+ * struct srcu_struct *. These calls happen from normal C functions,
+ * so a mismatched type traps under CONFIG_CFI_CLANG. */
+extern int (*dfm_init_srcu_struct)(struct srcu_struct *ssp);
+extern void (*dfm_cleanup_srcu_struct)(struct srcu_struct *ssp);
+extern void (*dfm_synchronize_srcu)(struct srcu_struct *ssp);
 
 int dfm_compat_init(void);
 extern unsigned int dfm_compat_missing;

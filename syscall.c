@@ -151,7 +151,10 @@ fail:
     return 0;
 }
 
-static int syscall_patch_text_nosync(void *dst, const void *src, size_t len)
+/* The body calls compat function pointers (copy_to_kernel_nofault,
+ * dcache_clean_inval_poc, __set_fixmap); keep CFI checks out of this
+ * raw text-patching primitive just like the pre-sync implementation. */
+static int __nocfi syscall_patch_text_nosync(void *dst, const void *src, size_t len)
 {
     unsigned long phys;
     void *map;
