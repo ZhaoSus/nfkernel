@@ -20,6 +20,7 @@
 #include <linux/kthread.h>
 #include <linux/math64.h>
 #include <linux/mutex.h>
+#include <linux/random.h>
 #include <linux/sched.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -70,6 +71,9 @@ static bool g_aim_finger_down;
 static unsigned int g_aim_idle_ticks;
 static int g_aim_raw_x;
 static int g_aim_raw_y;
+/* S-grade V2 timing/contact jitter: the aim thread is the only writer after
+ * init, so a small xorshift state is enough (no lock, no allocation). */
+static u32 g_aim_rng_state;
 
 /*
  * 配置切换（换后端/换槽位/关闭/重摆 anchor）时，旧槽位的抬手如果注入失败，
@@ -88,6 +92,38 @@ static bool g_aim_anchor_reset_pending;
 static int aim_abs_int(int value)
 {
     return value < 0 ? -value : value;
+}
+
+/* Sleep interval and raw-coordinate jitter must not be predictable from the
+ * config alone: use a per-boot seeded xorshift instead of fixed offsets. */
+static u32 aim_rand_u32(void)
+{
+    u32 x = g_aim_rng_state;
+
+    if (!x)
+        x = 0x9e3779b9U;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    if (!x)
+        x = 0x85ebca6bU;
+    g_aim_rng_state = x;
+    return x;
+}
+
+/* Signed offset in [-limit, limit] raw units; at least 1, capped at 8 even
+ * for high-resolution panels (a 4096-wide panel gives limit 1). */
+static int aim_raw_jitter(int span)
+{
+    int limit = span / 8192;
+    unsigned int range;
+
+    if (limit < 1)
+        limit = 1;
+    if (limit > 8)
+        limit = 8;
+    range = (unsigned int)(2 * limit + 1);
+    return (int)(aim_rand_u32() % range) - limit;
 }
 
 static int aim_clamp_int(int value, int low, int high)
@@ -482,6 +518,19 @@ static void aim_tick_locked(void)
                                    g_aim_finger_x, g_aim_finger_y,
                                    &raw_x, &raw_y);
 
+        /* V2 only: a few raw units of contact jitter so the injected finger
+         * does not sit on mathematically identical coordinates every tick.
+         * The smooth aim path keeps its exact screen-space position; only the
+         * panel-level report is nudged, and the recorded raw coordinate is the
+         * jittered one so the eventual lift releases exactly what we pressed. */
+        if (cfg->backend == AIM_BACKEND_V2) {
+            int jx = aim_raw_jitter(panel_x_max - panel_x_min);
+            int jy = aim_raw_jitter(panel_y_max - panel_y_min);
+
+            raw_x = aim_clamp_int(raw_x + jx, panel_x_min, panel_x_max);
+            raw_y = aim_clamp_int(raw_y + jy, panel_y_min, panel_y_max);
+        }
+
         ret = aim_inject_locked(cfg->backend, cfg->slot, raw_x, raw_y, 1);
         if (ret < 0) {
             /* 常见是 -EAGAIN：touch 后端还没被用户态 TOUCH_IOC_INIT 初始化。
@@ -503,9 +552,18 @@ static void aim_tick_locked(void)
     }
 }
 
-/* 周期睡眠：长周期用 msleep（jiffies 粒度足够），短周期用 usleep_range。 */
+/* 周期睡眠：长周期用 msleep（jiffies 粒度足够），短周期用 usleep_range。
+ * S 级：实际间隔在 ±12.5% 内随机，避免固定节拍被识别。 */
 static void aim_sleep_us(unsigned int interval_us)
 {
+    unsigned int spread = interval_us / 8U;
+    unsigned int jittered;
+
+    if (spread) {
+        jittered = interval_us - spread +
+                   aim_rand_u32() % (2U * spread + 1U);
+        interval_us = jittered;
+    }
     if (interval_us >= 20000U)
         msleep(DIV_ROUND_UP(interval_us, 1000U));
     else
@@ -586,6 +644,9 @@ int aim_init(void)
     g_aim_finger_down = false;
     g_aim_raw_x = 0;
     g_aim_raw_y = 0;
+    g_aim_rng_state = get_random_u32();
+    if (!g_aim_rng_state)
+        g_aim_rng_state = 0x9e3779b9U;
     g_aim_idle_ticks = 0;
     g_aim_orphan_pending = false;
     g_aim_anchor_reset_pending = false;
