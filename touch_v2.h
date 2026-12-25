@@ -14,4 +14,9 @@ void touch_v2_kick(void);
 bool touch_v2_panel_range(int *xmin, int *xmax, int *ymin, int *ymax);
 void touch_v2_exit(void);
 
+/* True only on the CPU currently replaying synthetic events through
+ * input_event(); input.c uses this to keep injected fingers out of its
+ * real-touch snapshot without relying on tracking-id ranges. */
+bool touch_v2_is_injecting(void);
+
 #endif /* TOUCH_V2_H */

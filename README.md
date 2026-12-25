@@ -14,6 +14,30 @@ make -j"$(nproc)" KDIR="$KERNEL_SRC"
 
 CI builds one module per supported KMI. Each `dfm-<kmi>.ko.zip` contains `dfm-<kmi>.ko` and has a companion `dfm-<kmi>.ko.zip.sha256` file. Pull request archives are available in the `dfm-kernel-modules` workflow artifact.
 
+## Touch Aim V2 injection
+
+The Touch Aim V2 ioctl ABI is unchanged; the kernel-side backend now uses an
+S-grade contact model:
+
+- Each press gets a fresh tracking id from a per-boot randomized sequence that
+  never reuses the legacy fixed `666..675` ids. `input.c` filters synthetic
+  frames by an explicit per-CPU in-flight flag instead of tracking-id ranges.
+- Logical aim slots map onto a free physical MT slot at press time and move away
+  from real fingers. Up events are only emitted for synthetic contacts that were
+  announced, and a real finger taking a slot cancels our queued events instead
+  of being overwritten.
+- The MT frame is capability driven: optional `ABS_MT_PRESSURE`,
+  `ABS_MT_TOUCH_MAJOR`, `ABS_MT_TOUCH_MINOR` and `ABS_MT_TOOL_TYPE` axes are only
+  emitted when the bound panel advertises them. Pressure/area learn the panel's
+  real-touch mean, ramp on touchdown and follow a bounded random walk.
+- `BTN_TOUCH` is held while a synthetic contact is on a button-requiring panel
+  and released only when neither real nor synthetic fingers remain.
+- Event-pool overflow lifts already announced synthetic contacts explicitly so
+  no finger can remain stuck; unload/release paths deliver their queued ups
+  immediately.
+- The aim thread jitters its period by ±12.5% and V2 raw coordinates by a few
+  raw units around the smooth path.
+
 ## Observer lifetimes
 
 `DFM_CAP_OBSERVER_LIFETIME` is required by current clients. Futex contexts retain

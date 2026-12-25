@@ -16,6 +16,7 @@
 
 #include "abi.h"
 #include "input.h"
+#include "touch_v2.h"
 
 /* 极老的内核头文件可能没把 input-event-codes.h 暴露出来；SYN_DROPPED 的
  * uapi 值是固定 3，兜底定义不影响真实内核路径。 */
@@ -334,6 +335,13 @@ static int kinput_input_event_pre(struct kprobe *p, struct pt_regs *regs)
 
     (void)p;
     if (!READ_ONCE(g_kinput_initialized))
+        return 0;
+    /* Touch Aim V2 replays its events synchronously through input_event()
+     * on the emitting CPU.  Those events (including BTN_TOUCH and SYN_REPORT
+     * we synthesize) must never enter the real-finger snapshot.  The flag is
+     * per-CPU so a real touch on another CPU is still published, and the old
+     * tracking-id filter below stays for V1/touch.c's 666+ slots. */
+    if (touch_v2_is_injecting())
         return 0;
 
     dev = (struct input_dev *)regs->regs[0];

@@ -5,8 +5,11 @@
 #include <linux/input.h>
 #include <linux/kprobes.h>
 #include <linux/mutex.h>
+#include <linux/random.h>
+#include <linux/smp.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/types.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 
@@ -14,53 +17,95 @@
 #include "touch_v2.h"
 
 /*
- * Touch Aim V2 follows the event-pool design from the supplied kernel
- * touch.h: user requests are cached, then spliced into the real touchscreen
- * stream immediately before its next SYN_REPORT.  The existing read-proxy
- * backend in touch.c remains independent and unchanged.
+ * Touch Aim V2: synthetic multi-touch is queued by the kernel aim thread (or
+ * by an ioctl client) and spliced into the real touchscreen stream before its
+ * next SYN_REPORT.  The read-proxy backend in touch.c remains independent.
+ *
+ * S-grade backend (wire-compatible with existing V2 callers):
+ *  - the MT protocol is capability driven: optional TOOL_TYPE, PRESSURE,
+ *    TOUCH_MAJOR and TOUCH_MINOR axes are only emitted when the bound panel
+ *    actually advertises them, and every frame carries the full axis set;
+ *  - each press gets a fresh tracking id from a randomized sequence instead
+ *    of the fixed 666+slot range, and input.c filters our frames by the
+ *    explicit in-flight flag rather than by tracking-id magic numbers;
+ *  - the requested aim slot is a logical slot.  A free physical slot is picked
+ *    at press time, avoiding real contacts and moving away if a real finger
+ *    later takes the slot; up events are only ever sent for synthetic
+ *    contacts that we actually announced, never for real slots;
+ *  - pressure/area follow a ramp during touchdown and a bounded random walk
+ *    around the mean of real values learned from this panel;
+ *  - event-pool overflow deliberately lifts already-announced synthetic
+ *    contacts instead of silently discarding a batch and leaving stuck
+ *    fingers behind.
  */
 #define TOUCH_V2_MAX_SLOTS  10
-#define TOUCH_V2_MAX_EVENTS 1024
+#define TOUCH_V2_MAX_EVENTS 2048
+/* Tracking ids 666..675 were the legacy fixed ids; never reuse them. */
 #define TOUCH_V2_TRACKING_BASE 666
+#define TOUCH_V2_TRACKING_SPAN 65534U
 
 struct touch_v2_cached_event {
     unsigned int type;
     unsigned int code;
     int value;
+    int slot; /* physical MT slot this event belongs to */
+};
+
+struct touch_v2_axis {
+    bool present;
+    int minimum;
+    int maximum;
+};
+
+struct touch_v2_stat {
+    s64 sum;
+    unsigned int count;
+};
+
+struct touch_v2_contact {
+    int tracking_id;
+    int x;
+    int y;
+    unsigned int age;
+    int pressure_bias;
+    int major_bias;
+    int minor_bias;
 };
 
 static DEFINE_SPINLOCK(g_touch_v2_pool_lock);
 static struct touch_v2_cached_event
     g_touch_v2_events[TOUCH_V2_MAX_EVENTS];
 static unsigned int g_touch_v2_event_count;
-static bool g_touch_v2_slot_active[TOUCH_V2_MAX_SLOTS];
+
+/* Logical (caller) slot -> physical MT slot, and the reverse owner. */
+static int g_touch_v2_map[TOUCH_V2_MAX_SLOTS];
+static int g_touch_v2_owner[TOUCH_V2_MAX_SLOTS];
+static struct touch_v2_contact g_touch_v2_contact[TOUCH_V2_MAX_SLOTS];
+/* True while the input core holds one of our synthetic contacts in this slot. */
+static bool g_touch_v2_panel_down[TOUCH_V2_MAX_SLOTS];
+
+/* Real contacts observed on the bound touchscreen. */
+static bool g_touch_v2_real_down[TOUCH_V2_MAX_SLOTS];
+static int g_touch_v2_real_tid[TOUCH_V2_MAX_SLOTS];
 
 static DEFINE_MUTEX(g_touch_v2_init_lock);
 static atomic_t g_touch_v2_draining = ATOMIC_INIT(0);
+/* CPU currently emitting cached events; only that CPU's recursive
+ * input_event calls are synthetic.  A real touch arriving on another CPU
+ * during kick() must still be observed so we never overwrite its slot. */
+static int g_touch_v2_emit_cpu = -1;
 static struct kprobe g_touch_v2_input_event_kp;
 static struct kprobe g_touch_v2_input_inject_event_kp;
 static bool g_touch_v2_input_event_registered;
 static bool g_touch_v2_input_inject_event_registered;
+static bool g_touch_v2_state_initialized;
 
-/* aim.c's kthread may tick before userspace sends TOUCH_IOC_INIT_V2: the
- * pool and spinlock are only valid after touch_v2_init() succeeds; inject
- * paths must return -EAGAIN instead of touching uninitialised state.
- * touch_v2_exit() clears the flag. */
+/* aim.c's kthread may tick before userspace sends TOUCH_IOC_INIT_V2. */
 static bool g_touch_v2_initialized;
 
-/* First touchscreen recognition caches the panel range and a device
- * reference: touch_v2_kick() needs a device to deliver to when no real
- * touch frame arrives, and aim.c inverse-maps through the raw range.
- * kprobe context only get_device()s (atomic); put_device() is deferred
- * to the put work or touch_v2_exit() (process context). */
+/* Bound touchscreen device and its cached capabilities. */
 static struct input_dev *g_touch_v2_panel_dev;
-/* ABS_MT_SLOT of the real touch. Injected frames switch the input core to a
- * virtual slot first; without restoring this afterwards the next real frames
- * (drivers usually do not repeat ABS_MT_SLOT for single-finger touches) would
- * be routed to the virtual slot. Only non-injected events update it. */
 static int g_touch_v2_real_slot;
-/* Replaced panel devices are handed to a work item: put_device() may sleep
- * and the kprobe pre-handler runs in atomic context. */
 #define TOUCH_V2_RETIRED_MAX 4
 static struct input_dev *g_touch_v2_retired[TOUCH_V2_RETIRED_MAX];
 static int g_touch_v2_retired_count;
@@ -71,6 +116,18 @@ static int g_touch_v2_panel_x_max;
 static int g_touch_v2_panel_y_min;
 static int g_touch_v2_panel_y_max;
 static bool g_touch_v2_panel_ready;
+static bool g_touch_v2_report_tool_type;
+static bool g_touch_v2_btn_supported;
+static bool g_touch_v2_real_btn_down;
+static bool g_touch_v2_btn_owned;
+static struct touch_v2_axis g_touch_v2_ax_pressure;
+static struct touch_v2_axis g_touch_v2_ax_major;
+static struct touch_v2_axis g_touch_v2_ax_minor;
+static struct touch_v2_stat g_touch_v2_stat_pressure;
+static struct touch_v2_stat g_touch_v2_stat_major;
+static struct touch_v2_stat g_touch_v2_stat_minor;
+static u32 g_touch_v2_rng_state;
+static int g_touch_v2_next_tid;
 
 static bool touch_v2_is_touchscreen(struct input_dev *dev)
 {
@@ -78,10 +135,8 @@ static bool touch_v2_is_touchscreen(struct input_dev *dev)
         return false;
 
     /* MT axes only: some vendor touch drivers do not report
-     * EV_KEY/BTN_TOUCH/BTN_TOOL_FINGER. Requiring those made the panel never
-     * get recognised on such devices and aim silently stayed at -EAGAIN.
-     * ABS_MT_SLOT stays mandatory because injection isolates itself in a
-     * virtual slot. */
+     * EV_KEY/BTN_TOUCH/BTN_TOOL_FINGER.  ABS_MT_SLOT stays mandatory because
+     * injection isolates itself in a virtual slot. */
     return test_bit(EV_ABS, dev->evbit) &&
            test_bit(ABS_MT_SLOT, dev->absbit) &&
            test_bit(ABS_MT_TRACKING_ID, dev->absbit) &&
@@ -89,28 +144,72 @@ static bool touch_v2_is_touchscreen(struct input_dev *dev)
            test_bit(ABS_MT_POSITION_Y, dev->absbit);
 }
 
-static bool touch_v2_make_room_locked(unsigned int needed)
+/* Read-only visibility for the kinput probe (input.c): every event emitted by
+ * touch_v2 while this is non-zero is synthetic and must not move the menu. */
+bool touch_v2_is_injecting(void)
 {
-    if (needed > TOUCH_V2_MAX_EVENTS)
-        return false;
-
-    if (g_touch_v2_event_count + needed > TOUCH_V2_MAX_EVENTS) {
-        /* Match the reference event-pool recovery: discard a stale full
-         * batch and keep accepting the newest aim state. Reset the announced
-         * slots too, so the next down is a complete tracking-id frame rather
-         * than an orphaned position-only move. */
-        g_touch_v2_event_count = 0;
-        memset(g_touch_v2_slot_active, 0,
-               sizeof(g_touch_v2_slot_active));
-        pr_warn_ratelimited("event pool full; stale batch discarded\n");
-        return true;
-    }
-
-    return false;
+    return atomic_read(&g_touch_v2_draining) != 0 &&
+           READ_ONCE(g_touch_v2_emit_cpu) == raw_smp_processor_id();
 }
 
-static void touch_v2_append_locked(unsigned int type,
-                                   unsigned int code, int value)
+static u32 touch_v2_rng_locked(void)
+{
+    u32 x = g_touch_v2_rng_state;
+
+    if (!x)
+        x = 0x6d2b79f5U;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    if (!x)
+        x = 0xa341316cU;
+    g_touch_v2_rng_state = x;
+    return x;
+}
+
+static int touch_v2_rand_range_locked(int low, int high)
+{
+    u32 span;
+
+    if (high <= low)
+        return low;
+    span = (u32)(high - low + 1);
+    return low + (int)(touch_v2_rng_locked() % span);
+}
+
+static void touch_v2_reset_slots_locked(void)
+{
+    int i;
+
+    g_touch_v2_event_count = 0;
+    for (i = 0; i < TOUCH_V2_MAX_SLOTS; ++i) {
+        g_touch_v2_map[i] = -1;
+        g_touch_v2_owner[i] = -1;
+        memset(&g_touch_v2_contact[i], 0, sizeof(g_touch_v2_contact[i]));
+        g_touch_v2_panel_down[i] = false;
+        g_touch_v2_real_down[i] = false;
+        g_touch_v2_real_tid[i] = -1;
+    }
+    g_touch_v2_real_slot = 0;
+    g_touch_v2_real_btn_down = false;
+    g_touch_v2_btn_owned = false;
+}
+
+static void touch_v2_reset_axis(struct input_dev *dev, unsigned int axis,
+                                struct touch_v2_axis *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!dev->absinfo || !test_bit(axis, dev->absbit))
+        return;
+    if (dev->absinfo[axis].maximum <= dev->absinfo[axis].minimum)
+        return;
+    out->present = true;
+    out->minimum = dev->absinfo[axis].minimum;
+    out->maximum = dev->absinfo[axis].maximum;
+}
+
+static void touch_v2_append_locked(unsigned int type, unsigned int code,
+                                   int value, int slot)
 {
     struct touch_v2_cached_event *event;
 
@@ -121,45 +220,345 @@ static void touch_v2_append_locked(unsigned int type,
     event->type = type;
     event->code = code;
     event->value = value;
+    event->slot = slot;
 }
 
-static void touch_v2_queue_down_locked(int slot, int x, int y)
+static bool touch_v2_any_panel_down_locked(void)
 {
-    bool first_down = !g_touch_v2_slot_active[slot];
+    int i;
 
-    if (touch_v2_make_room_locked(first_down ? 8U : 3U))
-        first_down = true;
-    touch_v2_append_locked(EV_ABS, ABS_MT_SLOT, slot);
+    for (i = 0; i < TOUCH_V2_MAX_SLOTS; ++i) {
+        if (g_touch_v2_panel_down[i])
+            return true;
+    }
+    return false;
+}
 
-    if (first_down) {
+/* Pool overflow recovery: forget queued transitions, then explicitly lift
+ * every synthetic contact that is already live on the input core.  These up
+ * events fit easily (at most 2 * MAX_SLOTS) and will be delivered on the next
+ * kick/flush, so no synthetic finger can remain stuck. */
+static void touch_v2_recover_overflow_locked(void)
+{
+    int i;
+
+    pr_warn_ratelimited("event pool full; releasing synthetic contacts\n");
+    g_touch_v2_event_count = 0;
+    for (i = 0; i < TOUCH_V2_MAX_SLOTS; ++i) {
+        g_touch_v2_map[i] = -1;
+        g_touch_v2_owner[i] = -1;
+    }
+    for (i = 0; i < TOUCH_V2_MAX_SLOTS; ++i) {
+        if (g_touch_v2_panel_down[i]) {
+            touch_v2_append_locked(EV_ABS, ABS_MT_SLOT, i, i);
+            touch_v2_append_locked(EV_ABS, ABS_MT_TRACKING_ID, -1, i);
+        }
+        g_touch_v2_panel_down[i] = false;
+        memset(&g_touch_v2_contact[i], 0, sizeof(g_touch_v2_contact[i]));
+    }
+}
+
+static void touch_v2_make_room_locked(unsigned int needed)
+{
+    if (needed > TOUCH_V2_MAX_EVENTS)
+        return;
+    if (g_touch_v2_event_count + needed > TOUCH_V2_MAX_EVENTS)
+        touch_v2_recover_overflow_locked();
+}
+
+static void touch_v2_learn_axis_locked(struct touch_v2_stat *stat,
+                                       const struct touch_v2_axis *axis,
+                                       int value)
+{
+    if (!axis->present || value <= axis->minimum || value > axis->maximum)
+        return;
+    if (stat->count == 0) {
+        stat->sum = value;
+        stat->count = 1;
+    } else if (stat->count < 32) {
+        stat->sum += value;
+        stat->count++;
+    } else {
+        /* Smooth exponential average over real touches on this panel. */
+        stat->sum += value - stat->sum / (s64)stat->count;
+    }
+}
+
+static int touch_v2_clamp_int(int value, int low, int high)
+{
+    if (value < low)
+        return low;
+    if (value > high)
+        return high;
+    return value;
+}
+
+/* Percentage of the axis range relative to its learned mean, with a bounded
+ * per-contact random walk (bias is in per-mille). */
+static int touch_v2_axis_value_locked(const struct touch_v2_axis *axis,
+                                      const struct touch_v2_stat *stat,
+                                      int fallback_pct, int bias, int ramp_pct)
+{
+    s64 span, base, value;
+
+    if (!axis->present)
+        return 0;
+    span = (s64)axis->maximum - (s64)axis->minimum;
+    if (span <= 0)
+        return axis->minimum;
+    if (stat->count)
+        base = stat->sum / (s64)stat->count;
+    else
+        base = (s64)axis->minimum + span * fallback_pct / 100;
+    value = base * (s64)(1000 + bias) / 1000;
+    value = value * (s64)ramp_pct / 100;
+    if (value < axis->minimum)
+        value = axis->minimum;
+    if (value > axis->maximum)
+        value = axis->maximum;
+    return (int)value;
+}
+
+static void touch_v2_walk_bias_locked(int *bias, int step, int limit)
+{
+    int delta = touch_v2_rand_range_locked(-step, step);
+
+    *bias = touch_v2_clamp_int(*bias + delta, -limit, limit);
+}
+
+static void touch_v2_queue_down_locked(int logical, int x, int y)
+{
+    struct touch_v2_contact *c;
+    int phys, tid;
+    bool first;
+
+    /* Recovery may run here and clear every queued mapping, so the mapping is
+     * inspected only after room has been guaranteed. */
+    touch_v2_make_room_locked(8U);
+    phys = g_touch_v2_map[logical];
+    first = phys < 0;
+
+    if (first) {
+        int i;
+
+        phys = -1;
+        if (!g_touch_v2_real_down[logical] &&
+            g_touch_v2_owner[logical] < 0)
+            phys = logical;
+        if (phys < 0) {
+            for (i = 1; i < TOUCH_V2_MAX_SLOTS; ++i) {
+                int candidate = (logical + i) % TOUCH_V2_MAX_SLOTS;
+
+                if (!g_touch_v2_real_down[candidate] &&
+                    g_touch_v2_owner[candidate] < 0) {
+                    phys = candidate;
+                    break;
+                }
+            }
+        }
+        if (phys < 0)
+            return;
+
+        tid = -1;
+        {
+            int tries;
+
+            for (tries = 0; tries < (int)TOUCH_V2_TRACKING_SPAN; ++tries) {
+                int candidate = g_touch_v2_next_tid;
+                bool used = false;
+                int j;
+
+                g_touch_v2_next_tid++;
+                if (g_touch_v2_next_tid > (int)TOUCH_V2_TRACKING_SPAN)
+                    g_touch_v2_next_tid = 1;
+                if (candidate >= TOUCH_V2_TRACKING_BASE &&
+                    candidate < TOUCH_V2_TRACKING_BASE + TOUCH_V2_MAX_SLOTS)
+                    continue;
+                for (j = 0; j < TOUCH_V2_MAX_SLOTS; ++j) {
+                    if (g_touch_v2_real_down[j] &&
+                        g_touch_v2_real_tid[j] == candidate) {
+                        used = true;
+                        break;
+                    }
+                    if (g_touch_v2_contact[j].tracking_id == candidate) {
+                        used = true;
+                        break;
+                    }
+                }
+                if (!used) {
+                    tid = candidate;
+                    break;
+                }
+            }
+        }
+        if (tid < 0)
+            return;
+
+        g_touch_v2_map[logical] = phys;
+        g_touch_v2_owner[phys] = logical;
+        c = &g_touch_v2_contact[phys];
+        memset(c, 0, sizeof(*c));
+        c->tracking_id = tid;
+        c->pressure_bias = touch_v2_rand_range_locked(-60, 60);
+        c->major_bias = touch_v2_rand_range_locked(-50, 50);
+        c->minor_bias = touch_v2_rand_range_locked(-50, 50);
+    } else {
+        c = &g_touch_v2_contact[phys];
+        if (c->age < 0xffffffffU)
+            c->age++;
+        touch_v2_walk_bias_locked(&c->pressure_bias, 45, 180);
+        touch_v2_walk_bias_locked(&c->major_bias, 35, 150);
+        touch_v2_walk_bias_locked(&c->minor_bias, 35, 150);
+    }
+    c->x = x;
+    c->y = y;
+
+    touch_v2_append_locked(EV_ABS, ABS_MT_SLOT, phys, phys);
+    if (first) {
         touch_v2_append_locked(EV_ABS, ABS_MT_TRACKING_ID,
-                               TOUCH_V2_TRACKING_BASE + slot);
-        touch_v2_append_locked(EV_ABS, ABS_MT_TOOL_TYPE,
-                               MT_TOOL_FINGER);
+                               c->tracking_id, phys);
+        if (g_touch_v2_report_tool_type)
+            touch_v2_append_locked(EV_ABS, ABS_MT_TOOL_TYPE,
+                                   MT_TOOL_FINGER, phys);
     }
+    touch_v2_append_locked(EV_ABS, ABS_MT_POSITION_X, x, phys);
+    touch_v2_append_locked(EV_ABS, ABS_MT_POSITION_Y, y, phys);
 
-    touch_v2_append_locked(EV_ABS, ABS_MT_POSITION_X, x);
-    touch_v2_append_locked(EV_ABS, ABS_MT_POSITION_Y, y);
+    if (g_touch_v2_ax_pressure.present) {
+        int ramp = c->age == 0 ? 72 : (c->age == 1 ? 90 : 100);
+        int value = touch_v2_axis_value_locked(&g_touch_v2_ax_pressure,
+                                               &g_touch_v2_stat_pressure,
+                                               40, c->pressure_bias, ramp);
 
-    if (first_down) {
-        touch_v2_append_locked(EV_ABS, ABS_MT_PRESSURE, 30);
-        touch_v2_append_locked(EV_ABS, ABS_MT_TOUCH_MAJOR, 30);
-        touch_v2_append_locked(EV_ABS, ABS_MT_TOUCH_MINOR, 30);
+        touch_v2_append_locked(EV_ABS, ABS_MT_PRESSURE, value, phys);
     }
+    if (g_touch_v2_ax_major.present) {
+        int ramp = c->age == 0 ? 65 : (c->age == 1 ? 84 : 100);
+        int value = touch_v2_axis_value_locked(&g_touch_v2_ax_major,
+                                               &g_touch_v2_stat_major,
+                                               18, c->major_bias, ramp);
 
-    g_touch_v2_slot_active[slot] = true;
+        touch_v2_append_locked(EV_ABS, ABS_MT_TOUCH_MAJOR, value, phys);
+    }
+    if (g_touch_v2_ax_minor.present) {
+        int ramp = c->age == 0 ? 65 : (c->age == 1 ? 84 : 100);
+        int value = touch_v2_axis_value_locked(&g_touch_v2_ax_minor,
+                                               &g_touch_v2_stat_minor,
+                                               14, c->minor_bias, ramp);
+
+        touch_v2_append_locked(EV_ABS, ABS_MT_TOUCH_MINOR, value, phys);
+    }
 }
 
-static void touch_v2_queue_up_locked(int slot)
+static void touch_v2_queue_up_locked(int logical)
 {
-    /* An up frame is idempotent (TRACKING_ID=-1 on a free slot is harmless),
-     * so always queue it. Returning early when slot_active is false loses the
-     * release after a pool overflow discarded a batch whose down had already
-     * been delivered: the game would keep a finger stuck on screen. */
-    (void)touch_v2_make_room_locked(2U);
-    touch_v2_append_locked(EV_ABS, ABS_MT_SLOT, slot);
-    touch_v2_append_locked(EV_ABS, ABS_MT_TRACKING_ID, -1);
-    g_touch_v2_slot_active[slot] = false;
+    int phys;
+
+    touch_v2_make_room_locked(2U);
+    phys = g_touch_v2_map[logical];
+    if (phys < 0)
+        return;
+    touch_v2_append_locked(EV_ABS, ABS_MT_SLOT, phys, phys);
+    touch_v2_append_locked(EV_ABS, ABS_MT_TRACKING_ID, -1, phys);
+    g_touch_v2_map[logical] = -1;
+    g_touch_v2_owner[phys] = -1;
+    memset(&g_touch_v2_contact[phys], 0, sizeof(g_touch_v2_contact[phys]));
+}
+
+static void touch_v2_drop_queued_slot_locked(int slot)
+{
+    unsigned int i, out = 0;
+
+    for (i = 0; i < g_touch_v2_event_count; ++i) {
+        if (g_touch_v2_events[i].slot == slot)
+            continue;
+        if (out != i)
+            g_touch_v2_events[out] = g_touch_v2_events[i];
+        out++;
+    }
+    g_touch_v2_event_count = out;
+}
+
+static void touch_v2_note_real_down_locked(int slot, int tid)
+{
+    int logical = g_touch_v2_owner[slot];
+
+    g_touch_v2_real_down[slot] = true;
+    g_touch_v2_real_tid[slot] = tid;
+
+    /* The real driver re-used a slot that still held a synthetic contact.
+     * Hand the slot over to the real finger immediately: cancel what we had
+     * queued for it and forget the mapping, so the next aim tick picks a
+     * different free slot instead of overwriting the user's touch. */
+    if (logical >= 0) {
+        g_touch_v2_map[logical] = -1;
+        g_touch_v2_owner[slot] = -1;
+        memset(&g_touch_v2_contact[slot], 0,
+               sizeof(g_touch_v2_contact[slot]));
+        touch_v2_drop_queued_slot_locked(slot);
+        g_touch_v2_panel_down[slot] = false;
+    }
+}
+
+static void touch_v2_observe_real_locked(struct input_dev *dev,
+                                         unsigned int type,
+                                         unsigned int code, int *value)
+{
+    int v = *value;
+
+    if (dev != g_touch_v2_panel_dev || type != EV_ABS)
+        return;
+    switch (code) {
+    case ABS_MT_SLOT:
+        g_touch_v2_real_slot = v;
+        break;
+    case ABS_MT_TRACKING_ID:
+        if (g_touch_v2_real_slot < 0 ||
+            g_touch_v2_real_slot >= TOUCH_V2_MAX_SLOTS)
+            break;
+        if (v >= 0) {
+            touch_v2_note_real_down_locked(g_touch_v2_real_slot, v);
+        } else {
+            g_touch_v2_real_down[g_touch_v2_real_slot] = false;
+            g_touch_v2_real_tid[g_touch_v2_real_slot] = -1;
+        }
+        break;
+    case ABS_MT_PRESSURE:
+        touch_v2_learn_axis_locked(&g_touch_v2_stat_pressure,
+                                   &g_touch_v2_ax_pressure, v);
+        break;
+    case ABS_MT_TOUCH_MAJOR:
+        touch_v2_learn_axis_locked(&g_touch_v2_stat_major,
+                                   &g_touch_v2_ax_major, v);
+        break;
+    case ABS_MT_TOUCH_MINOR:
+        touch_v2_learn_axis_locked(&g_touch_v2_stat_minor,
+                                   &g_touch_v2_ax_minor, v);
+        break;
+    default:
+        break;
+    }
+}
+
+/* Real BTN_TOUCH=0 must not release the button while a synthetic contact is
+ * still on the panel.  The value is changed in the probed call's register;
+ * otherwise the driver's own event would undo the held BTN_TOUCH. */
+static void touch_v2_observe_btn_locked(struct input_dev *dev,
+                                        unsigned int type,
+                                        unsigned int code, int *value)
+{
+    if (dev != g_touch_v2_panel_dev || type != EV_KEY || code != BTN_TOUCH)
+        return;
+    if (!*value) {
+        g_touch_v2_real_btn_down = false;
+        if (g_touch_v2_btn_supported && g_touch_v2_btn_owned &&
+            touch_v2_any_panel_down_locked()) {
+            *value = 1;
+            g_touch_v2_btn_owned = true;
+        }
+    } else {
+        g_touch_v2_real_btn_down = true;
+    }
 }
 
 static void touch_v2_put_workfn(struct work_struct *work)
@@ -181,13 +580,9 @@ static void touch_v2_put_workfn(struct work_struct *work)
         put_device(&retired[i]->dev);
 }
 
-/* Cache the bound touchscreen's absinfo range and hold a device reference
- * for touch_v2_kick(). Called from both kprobe pre-handlers (atomic
- * context): get_device() is atomic-safe; put_device() is deferred to the
- * put work. The first touchscreen stays bound: a different device only
- * replaces it when there is room in the retired list, the old reference is
- * handed over for release, and the range is taken from the bound device
- * instead of flapping with whichever touchscreen reported last. */
+/* Cache the bound touchscreen's capabilities and hold a device reference for
+ * touch_v2_kick().  Called from kprobe pre-handlers (atomic): get_device() is
+ * atomic-safe, put_device() is deferred to the put work. */
 static void touch_v2_cache_panel(struct input_dev *dev)
 {
     struct input_dev *old = NULL;
@@ -204,10 +599,11 @@ static void touch_v2_cache_panel(struct input_dev *dev)
         return;
     }
     if (g_touch_v2_panel_dev != dev) {
-        /* Take the reference before publishing the pointer. */
         get_device(&dev->dev);
         old = g_touch_v2_panel_dev;
         g_touch_v2_panel_dev = dev;
+        if (old)
+            touch_v2_reset_slots_locked();
         if (dev->absinfo) {
             g_touch_v2_panel_x_min = dev->absinfo[ABS_MT_POSITION_X].minimum;
             g_touch_v2_panel_x_max = dev->absinfo[ABS_MT_POSITION_X].maximum;
@@ -217,13 +613,23 @@ static void touch_v2_cache_panel(struct input_dev *dev)
         } else {
             WRITE_ONCE(g_touch_v2_panel_ready, false);
         }
+        memset(&g_touch_v2_stat_pressure, 0, sizeof(g_touch_v2_stat_pressure));
+        memset(&g_touch_v2_stat_major, 0, sizeof(g_touch_v2_stat_major));
+        memset(&g_touch_v2_stat_minor, 0, sizeof(g_touch_v2_stat_minor));
+        touch_v2_reset_axis(dev, ABS_MT_PRESSURE, &g_touch_v2_ax_pressure);
+        touch_v2_reset_axis(dev, ABS_MT_TOUCH_MAJOR, &g_touch_v2_ax_major);
+        touch_v2_reset_axis(dev, ABS_MT_TOUCH_MINOR, &g_touch_v2_ax_minor);
+        g_touch_v2_report_tool_type =
+            test_bit(ABS_MT_TOOL_TYPE, dev->absbit) && dev->absinfo != NULL;
+        g_touch_v2_btn_supported =
+            test_bit(EV_KEY, dev->evbit) && test_bit(BTN_TOUCH, dev->keybit);
+        g_touch_v2_real_btn_down = false;
+        g_touch_v2_btn_owned = false;
         if (old) {
             if (g_touch_v2_retired_count < TOUCH_V2_RETIRED_MAX) {
                 g_touch_v2_retired[g_touch_v2_retired_count++] = old;
                 schedule_put = true;
             }
-            /* List full: leaking one reference is safer than put_device()
-             * from atomic context. */
         }
     }
     spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
@@ -232,36 +638,93 @@ static void touch_v2_cache_panel(struct input_dev *dev)
         schedule_work(&g_touch_v2_put_work);
 }
 
+/* Keep the BTN_TOUCH key consistent with our synthetic contacts on devices
+ * that require EV_KEY/BTN_TOUCH alongside MT slots. */
+static void touch_v2_sync_btn_locked(struct input_dev *dev)
+{
+    if (!g_touch_v2_btn_supported)
+        return;
+    if (touch_v2_any_panel_down_locked()) {
+        input_event(dev, EV_KEY, BTN_TOUCH, 1);
+        g_touch_v2_btn_owned = true;
+    } else if (g_touch_v2_btn_owned && !g_touch_v2_real_btn_down) {
+        input_event(dev, EV_KEY, BTN_TOUCH, 0);
+        g_touch_v2_btn_owned = false;
+    } else if (g_touch_v2_real_btn_down) {
+        g_touch_v2_btn_owned = false;
+    }
+}
+
+/* Caller holds g_touch_v2_pool_lock and has set g_touch_v2_draining. */
+static void touch_v2_emit_batch_locked(struct input_dev *dev, bool close_frame)
+{
+    unsigned int i;
+
+    for (i = 0; i < g_touch_v2_event_count; ++i) {
+        const struct touch_v2_cached_event *event = &g_touch_v2_events[i];
+
+        if (event->type == EV_ABS && event->code == ABS_MT_TRACKING_ID &&
+            event->slot >= 0 && event->slot < TOUCH_V2_MAX_SLOTS)
+            g_touch_v2_panel_down[event->slot] = event->value >= 0;
+        input_event(dev, event->type, event->code, event->value);
+    }
+    g_touch_v2_event_count = 0;
+
+    touch_v2_sync_btn_locked(dev);
+
+    /* Hand the input core's current slot back to the real touch; in the
+     * inline path the driver's own SYN_REPORT still to be processed closes the
+     * frame.  kick() has no following driver frame, so it closes it itself. */
+    input_event(dev, EV_ABS, ABS_MT_SLOT, g_touch_v2_real_slot);
+    if (close_frame)
+        input_event(dev, EV_SYN, SYN_REPORT, 0);
+}
+
 static void touch_v2_flush_on_sync(struct input_dev *dev)
 {
     unsigned long flags;
-    unsigned int i;
 
     if (!touch_v2_is_touchscreen(dev))
         return;
 
-    /* input_event() below re-enters the probed symbol.  Kprobes normally
-     * suppresses a nested pre-handler; this guard also makes that assumption
-     * explicit and prevents a second CPU from draining the same batch. */
+    /* input_event() below re-enters the probed symbol. */
     if (atomic_cmpxchg(&g_touch_v2_draining, 0, 1) != 0)
         return;
+    WRITE_ONCE(g_touch_v2_emit_cpu, raw_smp_processor_id());
 
     spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
-    if (g_touch_v2_event_count) {
-        for (i = 0; i < g_touch_v2_event_count; ++i) {
-            const struct touch_v2_cached_event *event =
-                &g_touch_v2_events[i];
-            input_event(dev, event->type, event->code, event->value);
-        }
-        g_touch_v2_event_count = 0;
-        /* Hand the input core's current slot back to the real touch; the
-         * driver's own SYN_REPORT, still to be processed, closes the frame. */
-        input_event(dev, EV_ABS, ABS_MT_SLOT,
-                    READ_ONCE(g_touch_v2_real_slot));
-    }
+    if (g_touch_v2_event_count)
+        touch_v2_emit_batch_locked(dev, false);
     spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
 
+    WRITE_ONCE(g_touch_v2_emit_cpu, -1);
     atomic_set(&g_touch_v2_draining, 0);
+}
+
+/* Shared by both probed entry points.  *value may be rewritten (BTN_TOUCH). */
+static void touch_v2_handle_real(struct input_dev *dev, unsigned int type,
+                                 unsigned int code, int *value)
+{
+    unsigned long flags;
+
+    if (!dev || touch_v2_is_injecting())
+        return;
+
+    touch_v2_cache_panel(dev);
+    if (dev != READ_ONCE(g_touch_v2_panel_dev))
+        return;
+
+    if (type == EV_SYN && code == SYN_REPORT) {
+        touch_v2_flush_on_sync(dev);
+        return;
+    }
+
+    spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
+    if (type == EV_ABS)
+        touch_v2_observe_real_locked(dev, type, code, value);
+    else if (type == EV_KEY && code == BTN_TOUCH)
+        touch_v2_observe_btn_locked(dev, type, code, value);
+    spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
 }
 
 static int touch_v2_input_event_pre(struct kprobe *p, struct pt_regs *regs)
@@ -269,22 +732,11 @@ static int touch_v2_input_event_pre(struct kprobe *p, struct pt_regs *regs)
     struct input_dev *dev = (struct input_dev *)regs->regs[0];
     unsigned int type = (unsigned int)regs->regs[1];
     unsigned int code = (unsigned int)regs->regs[2];
+    int value = (int)regs->regs[3];
 
-    /* Events emitted by flush/kick re-enter this probe on kernels that allow
-     * nested probing, and kick() already holds the pool lock there: never
-     * treat them as real panel input. */
-    if (atomic_read(&g_touch_v2_draining))
-        return 0;
-
-    /* Only real touches may update the saved slot; our own injected SLOT
-     * events carry the virtual slot. */
-    if (type == EV_ABS && code == ABS_MT_SLOT)
-        WRITE_ONCE(g_touch_v2_real_slot, (int)regs->regs[3]);
-
-    touch_v2_cache_panel(dev);
-
-    if (type == EV_SYN && code == SYN_REPORT)
-        touch_v2_flush_on_sync(dev);
+    (void)p;
+    touch_v2_handle_real(dev, type, code, &value);
+    regs->regs[3] = (unsigned long)value;
     return 0;
 }
 
@@ -294,17 +746,13 @@ static int touch_v2_input_inject_event_pre(struct kprobe *p,
     struct input_handle *handle = (struct input_handle *)regs->regs[0];
     unsigned int type = (unsigned int)regs->regs[1];
     unsigned int code = (unsigned int)regs->regs[2];
+    int value = (int)regs->regs[3];
 
-    if (!handle || atomic_read(&g_touch_v2_draining))
+    (void)p;
+    if (!handle)
         return 0;
-
-    if (type == EV_ABS && code == ABS_MT_SLOT)
-        WRITE_ONCE(g_touch_v2_real_slot, (int)regs->regs[3]);
-
-    touch_v2_cache_panel(handle->dev);
-
-    if (type == EV_SYN && code == SYN_REPORT)
-        touch_v2_flush_on_sync(handle->dev);
+    touch_v2_handle_real(handle->dev, type, code, &value);
+    regs->regs[3] = (unsigned long)value;
     return 0;
 }
 
@@ -339,10 +787,6 @@ static int touch_v2_register_hooks_locked(void)
         pr_warn("register input_inject_event kprobe failed: %d\n",
                 inject_ret);
 
-    /* Real panel drivers report through input_event(), so that probe is the
-     * required clock for this backend. input_inject_event() is supplemental;
-     * accepting it alone would report init success but never drain hardware
-     * touch frames on normal devices. */
     if (!g_touch_v2_input_event_registered) {
         if (g_touch_v2_input_inject_event_registered) {
             unregister_kprobe(&g_touch_v2_input_inject_event_kp);
@@ -360,12 +804,32 @@ static int touch_v2_register_hooks_locked(void)
 
 long touch_v2_init(void)
 {
+    unsigned long flags;
     int ret;
 
     mutex_lock(&g_touch_v2_init_lock);
     if (!g_touch_v2_work_initialized) {
         INIT_WORK(&g_touch_v2_put_work, touch_v2_put_workfn);
         g_touch_v2_work_initialized = true;
+    }
+    if (!g_touch_v2_state_initialized) {
+        spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
+        touch_v2_reset_slots_locked();
+        memset(&g_touch_v2_stat_pressure, 0, sizeof(g_touch_v2_stat_pressure));
+        memset(&g_touch_v2_stat_major, 0, sizeof(g_touch_v2_stat_major));
+        memset(&g_touch_v2_stat_minor, 0, sizeof(g_touch_v2_stat_minor));
+        memset(&g_touch_v2_ax_pressure, 0, sizeof(g_touch_v2_ax_pressure));
+        memset(&g_touch_v2_ax_major, 0, sizeof(g_touch_v2_ax_major));
+        memset(&g_touch_v2_ax_minor, 0, sizeof(g_touch_v2_ax_minor));
+        g_touch_v2_report_tool_type = false;
+        g_touch_v2_btn_supported = false;
+        g_touch_v2_rng_state = get_random_u32();
+        if (!g_touch_v2_rng_state)
+            g_touch_v2_rng_state = 0x6d2b79f5U;
+        g_touch_v2_next_tid = 1 + (int)(touch_v2_rng_locked() %
+                                        (TOUCH_V2_TRACKING_SPAN - 1U));
+        g_touch_v2_state_initialized = true;
+        spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
     }
     ret = touch_v2_register_hooks_locked();
     mutex_unlock(&g_touch_v2_init_lock);
@@ -376,7 +840,7 @@ long touch_v2_event(void __user *arg)
 {
     struct touch_event_req req;
     unsigned long flags;
-    int ret;
+    long ret = 0;
 
     if (!arg)
         return -EINVAL;
@@ -395,7 +859,7 @@ long touch_v2_event(void __user *arg)
     else
         touch_v2_queue_up_locked(req.slot);
     spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
-    return 0;
+    return ret;
 }
 
 void touch_v2_release_all(void)
@@ -409,7 +873,7 @@ void touch_v2_release_all(void)
     spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
 
     /* Deliver the ups now: with no real touch frame there is no SYN_REPORT
-     * coming, so the virtual fingers would stay pressed on the panel and
+     * coming, so the synthetic fingers would stay pressed on the panel and
      * touch_v2_has_pending_events() would keep module unload blocked. */
     touch_v2_kick();
 
@@ -418,8 +882,7 @@ void touch_v2_release_all(void)
     spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
     if (g_touch_v2_event_count &&
         (!READ_ONCE(g_touch_v2_initialized) || !g_touch_v2_panel_dev)) {
-        g_touch_v2_event_count = 0;
-        memset(g_touch_v2_slot_active, 0, sizeof(g_touch_v2_slot_active));
+        touch_v2_reset_slots_locked();
     }
     spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
 }
@@ -435,8 +898,8 @@ bool touch_v2_has_pending_events(void)
     return pending;
 }
 
-/* aim.c injects a virtual touch from process context without going
- * through userspace memory copies. Uninitialised pool returns -EAGAIN. */
+/* aim.c injects a virtual touch from process context without going through
+ * userspace memory copies.  Uninitialised pool returns -EAGAIN. */
 long touch_v2_inject(int slot, int x, int y, int down)
 {
     unsigned long flags;
@@ -455,22 +918,17 @@ long touch_v2_inject(int slot, int x, int y, int down)
     return 0;
 }
 
-/* Deliver the pool without waiting for a real touch frame: aim.c kicks
- * once per tick after injecting. Mirrors touch_v2_flush_on_sync() but
- * targets the cached panel device and runs in the caller's process
- * context. */
+/* Deliver the pool without waiting for a real touch frame.  Mirrors the
+ * inline SYN_REPORT flush but targets the cached panel device and closes the
+ * frame itself since no real driver frame follows. */
 void touch_v2_kick(void)
 {
     struct input_dev *dev;
     unsigned long flags;
-    unsigned int i;
 
     if (!READ_ONCE(g_touch_v2_initialized))
         return;
 
-    /* Taking the pool lock first serialises with the inline SYN_REPORT
-     * flush (which holds it while draining) without busy-waiting on a flag.
-     * The device pointer is only stable/replaceable under this lock. */
     spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
     dev = READ_ONCE(g_touch_v2_panel_dev);
     if (!dev || !g_touch_v2_event_count) {
@@ -478,30 +936,18 @@ void touch_v2_kick(void)
         return;
     }
 
-    /* Mark draining so events emitted by input_event() below bypass our own
-     * pre-handlers instead of recursing into flush_on_sync()/cache_panel(). */
+    /* Events emitted by input_event() below bypass our own pre-handlers and
+     * are tagged synthetic for the kinput probe as well. */
+    WRITE_ONCE(g_touch_v2_emit_cpu, raw_smp_processor_id());
     atomic_set(&g_touch_v2_draining, 1);
-    for (i = 0; i < g_touch_v2_event_count; ++i) {
-        const struct touch_v2_cached_event *event =
-            &g_touch_v2_events[i];
-        input_event(dev, event->type, event->code, event->value);
-    }
-    g_touch_v2_event_count = 0;
-
-    /* Nobody else will flush this batch: hand the current slot back to
-     * the real touch and close the frame with our own SYN_REPORT,
-     * otherwise evdev clients never see or wake up for the events.
-     * draining stays set across the entire delivery (including the slot
-     * restore) so no pre-handler can sneak in midway. */
-    input_event(dev, EV_ABS, ABS_MT_SLOT,
-                READ_ONCE(g_touch_v2_real_slot));
-    input_event(dev, EV_SYN, SYN_REPORT, 0);
+    touch_v2_emit_batch_locked(dev, true);
     atomic_set(&g_touch_v2_draining, 0);
+    WRITE_ONCE(g_touch_v2_emit_cpu, -1);
     spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
 }
 
 /* Raw panel range cached at first touchscreen recognition; false when
- * unknown or uninitialised. aim.c skips the tick and reports -EAGAIN. */
+ * unknown or uninitialised.  aim.c skips the tick and reports -EAGAIN. */
 bool touch_v2_panel_range(int *xmin, int *xmax, int *ymin, int *ymax)
 {
     int ax_min, ax_max, ay_min, ay_max;
@@ -552,9 +998,12 @@ void touch_v2_exit(void)
         cancel_work_sync(&g_touch_v2_put_work);
 
     spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
-    g_touch_v2_event_count = 0;
-    memset(g_touch_v2_slot_active, 0, sizeof(g_touch_v2_slot_active));
-    g_touch_v2_real_slot = 0;
+    touch_v2_reset_slots_locked();
+    memset(&g_touch_v2_stat_pressure, 0, sizeof(g_touch_v2_stat_pressure));
+    memset(&g_touch_v2_stat_major, 0, sizeof(g_touch_v2_stat_major));
+    memset(&g_touch_v2_stat_minor, 0, sizeof(g_touch_v2_stat_minor));
+    g_touch_v2_report_tool_type = false;
+    g_touch_v2_btn_supported = false;
     panel_dev = g_touch_v2_panel_dev;
     g_touch_v2_panel_dev = NULL;
     retired_count = g_touch_v2_retired_count;
@@ -564,8 +1013,10 @@ void touch_v2_exit(void)
     }
     g_touch_v2_retired_count = 0;
     WRITE_ONCE(g_touch_v2_panel_ready, false);
+    g_touch_v2_state_initialized = false;
     spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
     atomic_set(&g_touch_v2_draining, 0);
+    WRITE_ONCE(g_touch_v2_emit_cpu, -1);
 
     if (panel_dev)
         put_device(&panel_dev->dev);
