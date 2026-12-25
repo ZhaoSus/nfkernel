@@ -1,5 +1,5 @@
 /*
- * NFLoaderDriver - self-contained native loader for the bs kernel module.
+ * ZSLoaderDriver - self-contained native loader for the bs kernel module.
  *
  * The eight per-KMI module images are embedded at build time
  * (dfm_native_modules.h) as zlib-compressed, XOR-obfuscated blobs. They are
@@ -34,8 +34,8 @@
 #include <unistd.h>
 #include <zlib.h>
 
-#if !defined(NFKERNEL_HTTPS)
-#error "mbedTLS support (NFKERNEL_HTTPS) is required for the version check"
+#if !defined(ZSKERNEL_HTTPS)
+#error "mbedTLS support (ZSKERNEL_HTTPS) is required for the version check"
 #endif
 
 #include <mbedtls/ctr_drbg.h>
@@ -44,7 +44,7 @@
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 
-#if defined(NFKERNEL_EMBEDDED_MODULES)
+#if defined(ZSKERNEL_EMBEDDED_MODULES)
 #include "dfm_native_modules.h"
 #else
 #error "dfm_native_modules.h is required"
@@ -148,7 +148,7 @@ static void warn(const char* text) {
 
 static void banner() {
     std::printf("\033[2J\033[H");
-    std::printf("%s<<<Welcome to NFKernel %s Driver!>>>%s\n\n", kYellow,
+    std::printf("%s<<<Welcome to ZSKernel %s Driver!>>>%s\n\n", kYellow,
                 kVersion, kReset);
     std::printf("%s", kMagenta);
     std::puts("      _  __         __  __   ____     ____");
@@ -156,7 +156,7 @@ static void banner() {
     std::puts("    /    / _ \\/ __/ __/ _ \\/ _// _ `/ / / ");
     std::puts("   /_/|_/\\___/_/  \\__/_//_/_/  \\_,_/_/_/  ");
     std::printf("%s", kReset);
-    std::printf("%s<<<欢迎使用 NFKernel 驱动加载>>>%s\n\n", kYellow, kReset);
+    std::printf("%s<<<欢迎使用 ZSKernel 驱动加载>>>%s\n\n", kYellow, kReset);
     std::printf("%s[!] 唯一官方 TG 地址如下，除以下地址外均为非官方：%s\n",
                 kYellow, kReset);
     std::printf("%s    %s%s\n", kTeal, kTgUrl, kReset);
@@ -942,7 +942,7 @@ enum LoadedDfmOwner {
     kLoadedForeign,
 };
 
-/* D43 is private to nfkernel: enenkernel leaves the command number unused, so
+/* D43 is private to zskernel: enenkernel leaves the command number unused, so
  * the kernel returns ENOTTY there. Any other answer (including EINVAL from an
  * empty batch) proves the command was recognised by our module. */
 static LoadedDfmOwner detect_loaded_dfm_owner() {
@@ -1548,7 +1548,7 @@ static int run_auto(const std::string& release, int detected,
 static void usage(std::FILE* stream, const char* program) {
     std::fprintf(
         stream,
-        "NFKernel %s 驱动加载\n\n"
+        "ZSKernel %s 驱动加载\n\n"
         "用法:\n"
         "  %s                     交互式选择内核版本并加载\n"
         "  %s --auto              自动按当前内核选择最接近的方案并加载\n"
@@ -1560,7 +1560,7 @@ static void usage(std::FILE* stream, const char* program) {
         "说明: 8 个内核版本的驱动已内嵌在本可执行文件里，加载时直接以\n"
         "memfd + finit_module 注入内核，不会在磁盘上释放任何 .ko 文件。\n"
         "需要 root 权限；本程序是 ELF 可执行文件，直接运行（不要用 sh）。\n"
-        "例如: su -c /data/local/tmp/NFLoaderDriver.sh --auto\n"
+        "例如: su -c /data/local/tmp/ZSLoaderDriver.sh --auto\n"
         "退出码: 0 成功, 1 加载失败, 2 用法错误, 3 非 root\n",
         kVersion, program, program, program, program, program, program);
 }
@@ -1587,7 +1587,7 @@ int main(int argc, char** argv) {
             return kExitOk;
         }
         if (std::strcmp(argument, "--version") == 0) {
-            std::printf("NFKernel %s (loader %s)\n", kVersion, kVersionFull);
+            std::printf("ZSKernel %s (loader %s)\n", kVersion, kVersionFull);
             return kExitOk;
         }
         if (std::strcmp(argument, "-q") == 0) {

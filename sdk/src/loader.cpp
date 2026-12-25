@@ -235,7 +235,7 @@ bool load_image(std::string image, std::string_view params)
     ElfView elf(image);
     if (image.size() > kMaxModuleSize || !elf.parse() ||
         !elf.modinfo("name", module_name) || module_name != "dfm") {
-        LOGE("loader: expected a raw AArch64 ELF module named nf");
+        LOGE("loader: expected a raw AArch64 ELF module named dfm");
         return false;
     }
     elf.modinfo("vermagic", vermagic);
@@ -265,13 +265,13 @@ bool load_image(std::string image, std::string_view params)
     // EEXIST alone is not success: an incompatible/other module may own the name.
     for (int attempt = 0; attempt < 10; ++attempt) {
         if (dfm::init()) {
-            LOGI("loader: NF module loaded and verified");
+            LOGI("loader: ZS module loaded and verified");
             return true;
         }
         if (attempt != 9)
             usleep(100000);
     }
-    LOGE("loader: module inserted/already exists but NF interface is unavailable");
+    LOGE("loader: module inserted/already exists but ZS interface is unavailable");
     return false;
 }
 
@@ -282,12 +282,12 @@ namespace loader {
 const char* module_filename(std::string_view release) {
     struct Module { const char* version; const char* filename; };
     static constexpr Module modules[] = {
-        {"6.18", "nf-android17-6.18.ko"},
-        {"6.12", "nf-android16-6.12.ko"},
-        {"6.6", "nf-android15-6.6.ko"},
-        {"6.1", "nf-android14-6.1.ko"},
-        {"5.15", "nf-android13-5.15.ko"},
-        {"5.10", "nf-android12-5.10.ko"},
+        {"6.18", "zs-android17-6.18.ko"},
+        {"6.12", "zs-android16-6.12.ko"},
+        {"6.6", "zs-android15-6.6.ko"},
+        {"6.1", "zs-android14-6.1.ko"},
+        {"5.15", "zs-android13-5.15.ko"},
+        {"5.10", "zs-android12-5.10.ko"},
     };
     for (const auto& module : modules) {
         if (release_matches(release, module.version))
@@ -349,7 +349,7 @@ bool load_module_file(const char* path, std::string_view params)
         }
         offset += size_t(count);
     }
-    LOGI("loader: loading NF module from %s", path);
+    LOGI("loader: loading ZS module from %s", path);
     return load_image(std::move(image), params);
 }
 

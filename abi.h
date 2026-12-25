@@ -895,7 +895,7 @@ static_assert(sizeof(struct aim_status) == 112, "ABI");
 static_assert(sizeof(struct dfm_sf_groups_req) == 32, "ABI");
 
 /* ========== 内核输入状态 ABI（必须与 kernel.h 逐字节一致，ioctl 'D' 52） ==========
- * nfkernel/input.c 在 input_event kprobe 里缓存真实触屏手指与音量键，用户态
+ * zskernel/input.c 在 input_event kprobe 里缓存真实触屏手指与音量键，用户态
  * 每帧 ioctl 一次取快照，驱动 ImGui 鼠标与菜单热键。虚拟手指(tracking_id>=666)
  * 绝不发布，避免自瞄注入的虚拟手指干扰菜单。
  * ================================================================================ */
