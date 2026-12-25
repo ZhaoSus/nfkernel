@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(zskernel VERSION 2.0 LANGUAGES CXX)
+    project(zskernel VERSION 3.0 LANGUAGES CXX)
 endif()
 
 if(NOT ANDROID OR NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
@@ -82,7 +82,7 @@ configure_package_config_file(cmake/zskernelConfig.cmake.in
     INSTALL_DESTINATION lib/cmake/zskernel
 )
 write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/zskernelConfigVersion.cmake"
-    VERSION 2.0 COMPATIBILITY SameMajorVersion
+    VERSION 3.0 COMPATIBILITY SameMajorVersion
 )
 install(TARGETS zskernel_sdk EXPORT zskernelTargets ARCHIVE DESTINATION lib)
 install(EXPORT zskernelTargets NAMESPACE zskernel:: DESTINATION lib/cmake/zskernel)

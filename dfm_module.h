@@ -10,7 +10,7 @@
 
 /* Loader/package identity only. The kernel module intentionally has no
  * MODULE_VERSION (matching enenkernel); this string never becomes modinfo. */
-#define DFM_MODULE_VERSION "2.0"
+#define DFM_MODULE_VERSION "3.0"
 
 enum dfm_stage_mode {
 	DFM_STAGE_FULL = 0,	/* syscall hook + reboot kprobe */
