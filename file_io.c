@@ -322,6 +322,14 @@ int dfm_file_io_init(void)
     const char *secctx = "u:r:ksu:s0";
     int ret;
 
+    /* override_creds/revert_creds are resolved optionally (6.18 GKI does
+     * not export them). With a NULL slot, the first file I/O would jump
+     * through NULL; disable file I/O cleanly instead. */
+    if (!dfm_override_creds || !dfm_revert_creds) {
+        pr_warn("file I/O disabled: override_creds/revert_creds unavailable\n");
+        return -EOPNOTSUPP;
+    }
+
     cred = prepare_kernel_cred(&init_task);
     if (!cred)
         return -ENOMEM;

@@ -248,6 +248,50 @@ out:
     return ret;
 }
 
+/* Fallback for kernels where compat resolution leaves the SRCU symbols
+ * unavailable. Do NOT call them through a NULL pointer from the hot
+ * syscall path: keep the module pinned while the handler runs, exactly as
+ * the pre-SRCU hook did. syscall_hook_init() picks this handler only when
+ * init_srcu_struct/synchronize_srcu/cleanup_srcu_struct are all present. */
+static bool g_syscall_use_srcu;
+
+static asmlinkage long __nocfi syscall_install_handler_pinned(const struct pt_regs *regs)
+{
+    int magic1;
+    int magic2;
+    int __user *outp;
+    long ret;
+
+    if (!regs || current_uid().val > 1000)
+        return -ENOSYS;
+
+    magic1 = (int)regs->regs[0];
+    magic2 = (int)regs->regs[1];
+    if (magic1 != INSTALL_MAGIC1 || magic2 != INSTALL_MAGIC2)
+        return -ENOSYS;
+
+    outp = (int __user *)(unsigned long)regs->regs[3];
+    if (!try_module_get(THIS_MODULE))
+        return -ENOSYS;
+    ret = install_fd_to_user(outp);
+    module_put(THIS_MODULE);
+    return ret;
+}
+
+static bool syscall_srcu_available(void)
+{
+    return dfm_init_srcu_struct && dfm_cleanup_srcu_struct &&
+           dfm_synchronize_srcu;
+}
+
+static void syscall_tasks_drain(void)
+{
+    if (dfm_synchronize_rcu_tasks)
+        dfm_synchronize_rcu_tasks();
+    else
+        synchronize_rcu();
+}
+
 static syscall_fn_t syscall_lookup_ni(void)
 {
     syscall_fn_t ni;
@@ -262,7 +306,7 @@ static syscall_fn_t syscall_lookup_ni(void)
 int syscall_hook_init(void)
 {
     syscall_fn_t ni_syscall;
-    syscall_fn_t replacement = syscall_install_handler;
+    syscall_fn_t replacement;
     int i;
     int ret;
     int install_ret = -ENOENT;
@@ -277,9 +321,23 @@ int syscall_hook_init(void)
     ni_syscall = syscall_lookup_ni();
     if (!ni_syscall)
         return -ENOENT;
-    ret = init_srcu_struct(&g_install_srcu);
-    if (ret)
-        return ret;
+
+    /* SRCU is optional at runtime: some kernels (including 6.18 GKI) do not expose
+     * init_srcu_struct/synchronize_srcu/cleanup_srcu_struct to modules.
+     * compat resolution then stores NULL, so calling through the macros
+     * here would fault inside finit_module and reboot the device. Keep the
+     * module-pinned handler for that case instead. */
+    if (syscall_srcu_available()) {
+        ret = init_srcu_struct(&g_install_srcu);
+        if (ret)
+            return ret;
+        g_syscall_use_srcu = true;
+        replacement = syscall_install_handler;
+    } else {
+        g_syscall_use_srcu = false;
+        replacement = syscall_install_handler_pinned;
+        pr_info("syscall hook: SRCU symbols unavailable, using module-pinned handler\n");
+    }
 
     for (i = 0; i < __NR_syscalls; i++) {
         if (READ_ONCE(g_sys_call_table[i]) != ni_syscall)
@@ -298,7 +356,10 @@ int syscall_hook_init(void)
         return 0;
     }
 
-    cleanup_srcu_struct(&g_install_srcu);
+    if (g_syscall_use_srcu) {
+        cleanup_srcu_struct(&g_install_srcu);
+        g_syscall_use_srcu = false;
+    }
     return install_ret;
 }
 
@@ -309,11 +370,18 @@ int syscall_hook_exit(void)
     if (g_hooked_nr < 0)
         return 0;
     ret = syscall_restore_hook(&g_sys_call_table[g_hooked_nr], g_orig_syscall,
-                               syscall_install_handler);
+                               g_syscall_use_srcu
+                                   ? syscall_install_handler
+                                   : syscall_install_handler_pinned);
     if (ret)
         return ret;
-    syscall_drain_hook(&g_install_srcu);
-    cleanup_srcu_struct(&g_install_srcu);
+    if (g_syscall_use_srcu) {
+        syscall_drain_hook(&g_install_srcu);
+        cleanup_srcu_struct(&g_install_srcu);
+        g_syscall_use_srcu = false;
+    } else {
+        syscall_tasks_drain();
+    }
     pr_info("syscall install hook restored nr %d\n", g_hooked_nr);
     g_hooked_nr = -1;
     g_orig_syscall = NULL;
@@ -541,6 +609,9 @@ int syscall_cpu_clock_init(void)
 #ifdef CONFIG_COMPAT
     syscall_fn_t *compat_table;
 #endif
+
+    if (!syscall_srcu_available())
+        return -EOPNOTSUPP;
 
     mutex_lock(&g_cpu_clock_mutex);
     if (!g_cpu_clock_status) {
