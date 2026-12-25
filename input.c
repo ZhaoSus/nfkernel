@@ -358,9 +358,11 @@ static int kinput_input_event_pre(struct kprobe *p, struct pt_regs *regs)
          * 输入设备丢帧时不能清掉真实触摸状态，否则菜单拖拽会中途松手。 */
         if (kinput_touch_mode(dev) == 0)
             return 0;
-        if (g_kinput_dev && dev != g_kinput_dev)
-            return 0;
         spin_lock_irqsave(&g_kinput_lock, flags);
+        if (g_kinput_dev && dev != g_kinput_dev) {
+            spin_unlock_irqrestore(&g_kinput_lock, flags);
+            return 0;
+        }
         memset(g_kinput_work.fingers, 0, sizeof(g_kinput_work.fingers));
         /* Drop stale coordinate-valid bits too: after SYN_DROPPED a resync
          * frame may report BTN_TOUCH before ABS_X/Y, and keeping the old
@@ -393,12 +395,16 @@ static int kinput_input_event_pre(struct kprobe *p, struct pt_regs *regs)
     /* 只认第一台触屏：多台满足判据的设备（主屏+外接/笔/虚拟输入）共用同一份
      * 工作副本和当前槽位，混用会互相踩槽。绑定后本模块生命周期内不切换；
      * 设备休眠唤醒被重新注册成新 input_dev 时保持旧绑定（重载模块可重绑）。 */
+    spin_lock_irqsave(&g_kinput_lock, flags);
+    /* Binding is first-wins and must be decided under the same lock that
+     * protects the shared work copy.  Two touchscreen devices can deliver
+     * their first events concurrently on different CPUs. */
     if (!g_kinput_dev)
         g_kinput_dev = dev;
-    else if (dev != g_kinput_dev)
+    else if (dev != g_kinput_dev) {
+        spin_unlock_irqrestore(&g_kinput_lock, flags);
         return 0;
-
-    spin_lock_irqsave(&g_kinput_lock, flags);
+    }
     if (!g_kinput_panel_ready)
         kinput_cache_panel_locked(dev, mode);
     if (type == EV_ABS)
@@ -418,6 +424,14 @@ long kinput_init(void)
         mutex_unlock(&g_kinput_init_lock);
         return 0;
     }
+    /* 冷却必须在 init 锁内判断/记录。否则并发首调时 A 刚记下时间戳、尚未完成
+     * register_kprobe()，B 会因冷却跳过初始化并误报第一次调用失败。 */
+    if (g_kinput_last_init_try &&
+        !time_after(jiffies, g_kinput_last_init_try + 5 * HZ)) {
+        mutex_unlock(&g_kinput_init_lock);
+        return -EAGAIN;
+    }
+    WRITE_ONCE(g_kinput_last_init_try, jiffies ? jiffies : 1);
 
     memset(&g_kinput_work, 0, sizeof(g_kinput_work));
     memset(&g_kinput_pub, 0, sizeof(g_kinput_pub));
@@ -504,14 +518,9 @@ long kinput_state_ioctl(void __user *arg)
     if (!READ_ONCE(g_kinput_initialized)) {
         /* main.c 用 (void)kinput_init() 调它：注册失败只打一行 warn、模块照样
          * 加载成功，于是这个功能以前就永久不可用了。在 ioctl 的进程上下文里
-         * 懒重试一次（5 秒冷却，避免每帧都去 register_kprobe），mod_init 阶段
-         * 的一次偶发失败可以自愈；真注册不上（符号缺失）则冷却后仍报 -ENODEV。 */
-        unsigned long now = jiffies;
-        unsigned long last = READ_ONCE(g_kinput_last_init_try);
-        if (last == 0 || time_after(now, last + 5 * HZ)) {
-            WRITE_ONCE(g_kinput_last_init_try, now ? now : 1);
-            (void)kinput_init();
-        }
+         * 懒重试一次（5 秒冷却由 kinput_init() 在初始化锁内统一控制），mod_init
+         * 阶段的一次偶发失败可以自愈；真注册不上（符号缺失）则冷却后仍报 -ENODEV。 */
+        (void)kinput_init();
         if (!READ_ONCE(g_kinput_initialized))
             return -ENODEV;
     }

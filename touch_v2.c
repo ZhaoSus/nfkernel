@@ -776,8 +776,12 @@ static enum hrtimer_restart touch_v2_pace_fn(struct hrtimer *timer)
     touch_v2_queue_down_locked(g_touch_v2_pace_slot,
                                g_touch_v2_pace_x, g_touch_v2_pace_y);
     touch_v2_emit_batch_locked(dev, true);
-    atomic_set(&g_touch_v2_draining, 0);
+    /* Clear our emitter identity while still holding the pool lock.  Only
+     * then release emission right: a real SYN on another CPU can win the
+     * cmpxchg and publish its own emit_cpu as soon as draining becomes 0,
+     * and must never be overwritten by a late store from this emitter. */
     WRITE_ONCE(g_touch_v2_emit_cpu, -1);
+    atomic_set(&g_touch_v2_draining, 0);
 
     if (g_touch_v2_pace_down) {
         hrtimer_forward_now(timer, ns_to_ktime(g_touch_v2_frame_period_ns));
@@ -806,10 +810,14 @@ static void touch_v2_flush_on_sync(struct input_dev *dev)
     touch_v2_note_real_frame_locked();
     if (g_touch_v2_event_count)
         touch_v2_emit_batch_locked(dev, false);
-    spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
-
+    /* Release emission right while still under the pool lock.  A concurrent
+     * touch_v2_inject(UP) queues its event and calls kick(); if kick observes
+     * draining != 0 it assumes the current flush will drain the shared pool.
+     * Clearing the flags after unlock left a window where the flush had
+     * already drained the pool but kick skipped it, stranding the UP. */
     WRITE_ONCE(g_touch_v2_emit_cpu, -1);
     atomic_set(&g_touch_v2_draining, 0);
+    spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
 }
 
 /* Shared by both probed entry points.  *value may be rewritten (BTN_TOUCH). */
@@ -1101,8 +1109,10 @@ void touch_v2_kick(void)
     }
     WRITE_ONCE(g_touch_v2_emit_cpu, raw_smp_processor_id());
     touch_v2_emit_batch_locked(dev, true);
-    atomic_set(&g_touch_v2_draining, 0);
+    /* Identity first, then the draining flag: a real SYN racing for emission
+     * right must not have its emit_cpu overwritten by our late store. */
     WRITE_ONCE(g_touch_v2_emit_cpu, -1);
+    atomic_set(&g_touch_v2_draining, 0);
     spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
 }
 

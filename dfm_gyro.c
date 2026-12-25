@@ -437,12 +437,11 @@ static void dfm_gyro_direct_work_fn(struct work_struct *work)
 	if (!dfm_gyro_direct_task)
 		return;
 	/* If the normal syscall path produced a rewrite after this speculative
-	 * fallback was started, the primary path is alive: stop scanning and
-	 * retire the task reference/buffer so it can take over exclusively. */
+	 * fallback was started, the primary path is alive: retire the scanner.
+	 * The watchdog/stop path reclaims its task reference and buffer. */
 	if (atomic64_read(&dfm_gyro_rewritten) !=
 	    atomic64_read(&dfm_gyro_direct_mark)) {
 		WRITE_ONCE(dfm_gyro_direct_active, false);
-		dfm_gyro_direct_release_resources();
 		return;
 	}
 	/* mem_read_kernel()/mem_write_kernel() resolve the target by numeric
@@ -452,11 +451,10 @@ static void dfm_gyro_direct_work_fn(struct work_struct *work)
 	if (!pid_alive(dfm_gyro_direct_task) ||
 	    (READ_ONCE(dfm_gyro_direct_task->flags) & PF_EXITING) ||
 	    READ_ONCE(dfm_gyro_direct_task->exit_state)) {
-		/* No further work can use the task or buffer.  Releasing them
-		 * here is safe because cancel_delayed_work_sync() in stop()
-		 * waits for this callback to return. */
+		/* Retire only; direct_start()/direct_stop() release the task
+		 * reference and buffer under dfm_gyro_lock.  Freeing them from
+		 * this worker could race the watchdog calling direct_start(). */
 		WRITE_ONCE(dfm_gyro_direct_active, false);
-		dfm_gyro_direct_release_resources();
 		return;
 	}
 	if (buf) {
@@ -483,7 +481,6 @@ static void dfm_gyro_direct_work_fn(struct work_struct *work)
 			} else {
 				if (++dfm_gyro_direct_idle_scans >= 128) {
 					WRITE_ONCE(dfm_gyro_direct_active, false);
-					dfm_gyro_direct_release_resources();
 					return;
 				}
 				if (READ_ONCE(dfm_gyro_direct_active))
@@ -501,7 +498,6 @@ static void dfm_gyro_direct_work_fn(struct work_struct *work)
 		if (ret) {
 			if (++dfm_gyro_direct_fail_streak >= 64) {
 				WRITE_ONCE(dfm_gyro_direct_active, false);
-				dfm_gyro_direct_release_resources();
 				return;
 			}
 		} else {
@@ -509,10 +505,9 @@ static void dfm_gyro_direct_work_fn(struct work_struct *work)
 			if (wrote)
 				dfm_gyro_direct_idle_scans = 0;
 			else if (++dfm_gyro_direct_idle_scans >= 128) {
-				/* Candidate mapping was unrelated; stop scanning
-				 * and drop the task reference/buffer as well. */
+				/* Candidate mapping was unrelated; retire and let the
+				 * watchdog/stop path reclaim the resources. */
 				WRITE_ONCE(dfm_gyro_direct_active, false);
-				dfm_gyro_direct_release_resources();
 				return;
 			}
 		}
@@ -599,23 +594,33 @@ static int dfm_gyro_direct_start(pid_t tgid)
 /*
  * Delayed, low-frequency watchdog for the shared-memory fallback.
  *
- * Primary path: kretprobe on the sensor read/recvmsg syscalls.  When it is
- * active (rewritten advances) no fallback work is queued and no game memory
- * is scanned.  If it produced nothing during the grace window, the old
- * SensorDirectChannel scanner is started; while that fallback owns delivery
- * this watchdog only re-checks every 2s.  A later primary rewrite makes
- * dfm_gyro_direct_work_fn() retire the scanner immediately.
+ * Primary path: kretprobe on the sensor read/recvmsg syscalls.  The watchdog
+ * stays queued every 2s while enabled and instead of scanning, just refreshes
+ * its mark when primary rewrites advance (no scanner is started).  If primary
+ * produces nothing during the grace window, or later goes silent again, the
+ * old SensorDirectChannel scanner is started.  A later primary rewrite makes
+ * dfm_gyro_direct_work_fn() retire the scanner immediately; this watchdog
+ * reclaims its resources and stays armed in case primary goes silent again.
  *
  * We must never take dfm_gyro_lock with a plain lock here: disable/remove
- * holds it while cancel_delayed_work_sync() waits for this callback.
+ * holds it while cancel_delayed_work_sync() waits for this callback.  Losing
+ * mutex_trylock() to a brief QUERY/SET therefore requeues instead of exiting.
  */
 static void dfm_gyro_fallback_work_fn(struct work_struct *work)
 {
 	s64 now;
 
 	(void)work;
-	if (!mutex_trylock(&dfm_gyro_lock))
+	if (!mutex_trylock(&dfm_gyro_lock)) {
+		/* QUERY / same-target SET only hold the lock briefly.  Losing this
+		 * attempt must not stop the watchdog: reschedule and retry.  All
+		 * stop paths use cancel_delayed_work_sync(), which also cancels a
+		 * self-requeue done by this running callback. */
+		if (READ_ONCE(dfm_gyro_enabled))
+			mod_delayed_work(system_wq, &dfm_gyro_fallback_work,
+					 msecs_to_jiffies(100));
 		return;
+	}
 	if (!READ_ONCE(dfm_gyro_enabled) ||
 	    !READ_ONCE(dfm_gyro_registered) ||
 	    !dfm_gyro_target_alive(READ_ONCE(dfm_gyro_target_task)))
@@ -623,18 +628,26 @@ static void dfm_gyro_fallback_work_fn(struct work_struct *work)
 
 	now = atomic64_read(&dfm_gyro_rewritten);
 	if (now != atomic64_read(&dfm_gyro_primary_mark)) {
-		/* Main path delivered at least one rewrite since enable: confirm it
-		 * and stop the watchdog.  Any speculative direct worker sees the
-		 * same counter difference and retires itself. */
+		/* Primary delivered a rewrite: update the mark and let a direct
+		 * worker that may have been started retire itself.  Keep watching
+		 * though -- one primary rewrite does not guarantee the syscall path
+		 * stays in use (the game may switch to SensorDirectChannel later). */
 		atomic64_set(&dfm_gyro_primary_mark, now);
-		goto out_unlock;
+		/* The retired scanner leaves its task/buffer for this serialized
+		 * path to reclaim (it never frees them from the worker itself). */
+		if (!READ_ONCE(dfm_gyro_direct_active))
+			dfm_gyro_direct_stop();
+	} else if (!READ_ONCE(dfm_gyro_direct_active)) {
+		/* Also reclaims the task/buffer of a scanner that just retired. */
+		(void)dfm_gyro_direct_start(READ_ONCE(dfm_gyro_tgid));
 	}
 
-	if (!READ_ONCE(dfm_gyro_direct_active))
-		(void)dfm_gyro_direct_start(READ_ONCE(dfm_gyro_tgid));
-
+	/* Continuous watchdog while the feature is enabled and the target lives.
+	 * It retries direct_start after an idle/failed scanner retired and picks
+	 * the fallback up again if the primary path goes silent after having
+	 * worked once. */
 	if (READ_ONCE(dfm_gyro_enabled) && READ_ONCE(dfm_gyro_registered) &&
-	    atomic64_read(&dfm_gyro_rewritten) == now)
+	    dfm_gyro_target_alive(READ_ONCE(dfm_gyro_target_task)))
 		mod_delayed_work(system_wq, &dfm_gyro_fallback_work,
 				 msecs_to_jiffies(DFM_GYRO_FALLBACK_RETRY_MS));
 out_unlock:
