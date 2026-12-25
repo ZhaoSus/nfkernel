@@ -68,6 +68,38 @@ jobs:
             fi
           done
 
+          # Vendor kernels (OnePlus) reject user per-CPU data before init.
+          # Only kernel-generated allocation-tag counters and $d placeholders
+          # may live in .percpu; everything else must use normal allocations.
+          llvm-readelf -S dfm.ko > /tmp/dfm_sections.txt
+          if grep -q "\.percpu" /tmp/dfm_sections.txt; then
+            grep -q "\.symtab" /tmp/dfm_sections.txt || {
+              echo "::error::dfm.ko has no .symtab; the percpu guard cannot run"
+              exit 1
+            }
+            percpu_idxs=$(sed -n "s/^ *\[ *\([0-9][0-9]*\)\] *\(\.data\.\.percpu[^ ]*\).*/\1/p" /tmp/dfm_sections.txt | tr "\n" " ")
+            if [ -z "$percpu_idxs" ]; then
+              echo "::error::a .percpu section is present but its index was not parsed"
+              exit 1
+            fi
+            bad_percpu=$(llvm-readelf -s --wide dfm.ko \
+              | awk -v idxs="$percpu_idxs" "BEGIN{n=split(idxs,a); for(i=1;i<=n;i++) want[a[i]+0]=1} \$7 ~ /^[0-9]+\$/ && (\$7+0 in want) {print \$8}" \
+              | grep -vE "(\._alloc_tag_cntr(\$|\\.)|^\\.data\\.\\.percpu|^\\\$[dx](\\.|\$)|^$)" || true)
+            if [ -n "$bad_percpu" ]; then
+              echo "::error::dfm.ko has user per-CPU data (vendor kernels reject it before init):"
+              echo "$bad_percpu"
+              exit 1
+            fi
+          fi
+          # Runtime-resolved symbols must never remain undefined imports: a
+          # direct reference fails to load on GKI kernels where they are hidden.
+          risky=$(llvm-nm -u dfm.ko | sed "s/.* //" | grep -E "^(synchronize_rcu_tasks|fget_task|sock_from_file|init_srcu_struct|cleanup_srcu_struct|synchronize_srcu|wait_task_inactive|put_task_stack|get_wchan|kallsyms_lookup_name|kallsyms_lookup_size_offset|posix_cpu_clock_get|sys_call_table|compat_sys_call_table|close_fd|kern_path|override_creds|revert_creds|kernel_read|kernel_write|task_work_add|filp_open|get_vm_area_caller|apply_to_page_range|free_vm_area|__sync_icache_dcache|set_security_override_from_ctx|get_task_exe_file|groups_alloc|groups_search|groups_sort|set_current_groups|init_mm|get_pid|put_pid|find_vpid|pid_task)$" || true)
+          if [ -n "$risky" ]; then
+            echo "::error::dfm.ko directly references runtime-resolved symbols:"
+            echo "$risky"
+            exit 1
+          fi
+
       - name: Prepare kernel artifact
         run: |
           set -euo pipefail

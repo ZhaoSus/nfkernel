@@ -57,7 +57,10 @@ static u32 g_udp_count;
 static struct udp_cap_packet *g_udp_pool;
 static struct udp_cap_packet *g_udp_ring[UDP_CAP_RING];
 static struct udp_cap_packet *g_udp_read_slots[UDP_CAP_READ_MAX];
-static DEFINE_PER_CPU(struct udp_cap_packet *, g_udp_scratch);
+/* Per-CPU scratch pointers live in a CPU-indexed array instead of a per-CPU
+ * section: vendor kernels reject modules carrying user per-CPU data at load.
+ * The array is sized by nr_cpu_ids in udp_ensure_ring(). */
+static struct udp_cap_packet **g_udp_scratch;
 static struct udp_cap_packet *g_udp_stage;
 static DEFINE_MUTEX(g_udp_read_lock);
 
@@ -160,7 +163,7 @@ static int udp_rcv_one_pre(struct kprobe *p, struct pt_regs *regs)
     /* Kprobe handlers cannot migrate and recursive probes are suppressed.
      * Thus this CPU's scratch packet is private until it is published.
      * Configuration changes unregister/drain the probe before updating it. */
-    scratch = this_cpu_ptr(&g_udp_scratch);
+    scratch = &g_udp_scratch[raw_smp_processor_id()];
     slot = *scratch;
     if (udp_fill_packet(skb, slot))
         return 0;
@@ -222,6 +225,7 @@ static int udp_ensure_ring(void)
 {
     struct udp_cap_packet *pool;
     struct udp_cap_packet *stage;
+    struct udp_cap_packet **scratch;
     u32 i;
     int cpu;
 
@@ -236,6 +240,12 @@ static int udp_ensure_ring(void)
         vfree(pool);
         return -ENOMEM;
     }
+    scratch = vzalloc(sizeof(*scratch) * nr_cpu_ids);
+    if (!scratch) {
+        vfree(stage);
+        vfree(pool);
+        return -ENOMEM;
+    }
     /* Caller holds init/read mutexes, and the probe is not registered. */
     for (i = 0; i < UDP_CAP_RING; i++)
         g_udp_ring[i] = &pool[i];
@@ -243,7 +253,8 @@ static int udp_ensure_ring(void)
         g_udp_read_slots[i] = &pool[UDP_CAP_RING + i];
     i = UDP_CAP_RING + UDP_CAP_READ_MAX;
     for_each_possible_cpu(cpu)
-        per_cpu(g_udp_scratch, cpu) = &pool[i++];
+        scratch[cpu] = &pool[i++];
+    g_udp_scratch = scratch;
     g_udp_stage = stage;
     g_udp_pool = pool;
     return 0;
@@ -573,8 +584,10 @@ void udp_capture_exit(void)
     udp_stop_locked();
     vfree(g_udp_pool);
     vfree(g_udp_stage);
+    vfree(g_udp_scratch);
     g_udp_pool = NULL;
     g_udp_stage = NULL;
+    g_udp_scratch = NULL;
     mutex_unlock(&g_udp_read_lock);
     mutex_unlock(&g_udp_init_lock);
 }
