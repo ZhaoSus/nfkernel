@@ -36,6 +36,10 @@ static bool g_touch_v2_slot_active[TOUCH_V2_MAX_SLOTS];
 
 static DEFINE_MUTEX(g_touch_v2_init_lock);
 static atomic_t g_touch_v2_draining = ATOMIC_INIT(0);
+static struct kprobe g_touch_v2_input_event_kp;
+static struct kprobe g_touch_v2_input_inject_event_kp;
+static bool g_touch_v2_input_event_registered;
+static bool g_touch_v2_input_inject_event_registered;
 
 /* aim.c's kthread may tick before userspace sends TOUCH_IOC_INIT_V2: the
  * pool and spinlock are only valid after touch_v2_init() succeeds; inject
@@ -55,10 +59,6 @@ static int g_touch_v2_panel_x_max;
 static int g_touch_v2_panel_y_min;
 static int g_touch_v2_panel_y_max;
 static bool g_touch_v2_panel_ready;
-static struct kprobe g_touch_v2_input_event_kp;
-static struct kprobe g_touch_v2_input_inject_event_kp;
-static bool g_touch_v2_input_event_registered;
-static bool g_touch_v2_input_inject_event_registered;
 
 static bool touch_v2_is_touchscreen(struct input_dev *dev)
 {
@@ -147,8 +147,6 @@ static void touch_v2_queue_up_locked(int slot)
     g_touch_v2_slot_active[slot] = false;
 }
 
-static void touch_v2_flush_on_sync(struct input_dev *dev)
-
 /* Cache the first touchscreen's absinfo range and hold a device reference
  * for touch_v2_kick(). Called from both kprobe pre-handlers (atomic
  * context): get_device() is atomic-safe; put_device() is deferred. */
@@ -176,6 +174,7 @@ static void touch_v2_cache_panel(struct input_dev *dev)
     g_touch_v2_panel_y_max = abs[ABS_MT_POSITION_Y].maximum;
 }
 
+static void touch_v2_flush_on_sync(struct input_dev *dev)
 {
     unsigned long flags;
     unsigned int i;
@@ -202,13 +201,12 @@ static void touch_v2_cache_panel(struct input_dev *dev)
 }
 
 static int touch_v2_input_event_pre(struct kprobe *p, struct pt_regs *regs)
-
-    touch_v2_cache_panel(dev);
-
 {
     struct input_dev *dev = (struct input_dev *)regs->regs[0];
     unsigned int type = (unsigned int)regs->regs[1];
     unsigned int code = (unsigned int)regs->regs[2];
+
+    touch_v2_cache_panel(dev);
 
     if (type == EV_SYN && code == SYN_REPORT)
         touch_v2_flush_on_sync(dev);
@@ -218,13 +216,11 @@ static int touch_v2_input_event_pre(struct kprobe *p, struct pt_regs *regs)
 static int touch_v2_input_inject_event_pre(struct kprobe *p,
                                            struct pt_regs *regs)
 {
-    struct input_handle *handle =
-
-    touch_v2_cache_panel(handle->dev);
-
-        (struct input_handle *)regs->regs[0];
+    struct input_handle *handle = (struct input_handle *)regs->regs[0];
     unsigned int type = (unsigned int)regs->regs[1];
     unsigned int code = (unsigned int)regs->regs[2];
+
+    touch_v2_cache_panel(handle->dev);
 
     if (handle && type == EV_SYN && code == SYN_REPORT)
         touch_v2_flush_on_sync(handle->dev);
@@ -275,9 +271,9 @@ static int touch_v2_register_hooks_locked(void)
     }
 
     pr_info("event-pool hooks ready input_event=%d input_inject_event=%d\n",
-    g_touch_v2_initialized = true;
             g_touch_v2_input_event_registered ? 1 : 0,
             g_touch_v2_input_inject_event_registered ? 1 : 0);
+    g_touch_v2_initialized = true;
     return 0;
 }
 
@@ -329,6 +325,15 @@ void touch_v2_release_all(void)
 }
 
 bool touch_v2_has_pending_events(void)
+{
+    unsigned long flags;
+    bool pending;
+
+    spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
+    pending = g_touch_v2_event_count != 0;
+    spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
+    return pending;
+}
 
 /* aim.c injects a virtual touch from process context without going
  * through userspace memory copies. Uninitialised pool returns -EAGAIN. */
@@ -415,15 +420,6 @@ bool touch_v2_panel_range(int *xmin, int *xmax, int *ymin, int *ymax)
     *ymin = ay_min;
     *ymax = ay_max;
     return true;
-}
-{
-    unsigned long flags;
-    bool pending;
-
-    spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
-    pending = g_touch_v2_event_count != 0;
-    spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
-    return pending;
 }
 
 void touch_v2_exit(void)

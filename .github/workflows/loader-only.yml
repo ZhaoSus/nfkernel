@@ -1,6 +1,9 @@
 name: Rebuild native loader only
 
 on:
+  push:
+    paths:
+      - 'sdk/**'
   workflow_dispatch:
     inputs:
       release_tag:
@@ -28,7 +31,27 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Guard loader-only rebuild
+        if: github.event_name == 'push'
+        id: guard
+        run: |
+          set -euo pipefail
+          base="${{ github.event.before }}"
+          if [ "$base" = "00000000000000000000000000000000000000" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --name-only "$base" HEAD)"
+          kernel="$(printf '%s\n' "$changed" | grep -vE '^(sdk/|\.github/|README\.md)' | grep -v '^$' || true)"
+          if [ -n "$kernel" ]; then
+            echo "::warning::Kernel sources changed ($kernel); skipping loader-only rebuild."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
 
+        if: steps.guard.outputs.skip != 'true'
       - name: Resolve target release
         id: rel
         run: |
@@ -44,6 +67,7 @@ jobs:
           gh release view "$tag" --json tagName,isDraft --jq '.tagName + " draft=" + (.isDraft|tostring)' >&2
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
+        if: steps.guard.outputs.skip != 'true'
       - name: Download previous release assets
         env:
           RELEASE_TAG: ${{ steps.rel.outputs.tag }}
@@ -59,11 +83,13 @@ jobs:
           test "$(ls modules/*.ko | wc -l)" -eq 8
           ls -l modules/*.ko
 
+        if: steps.guard.outputs.skip != 'true'
       - name: Generate embedded module table
         run: |
           set -euo pipefail
           python3 sdk/tools/gen_embedded_modules.py sdk/tools/dfm_native_modules.h modules
 
+        if: steps.guard.outputs.skip != 'true'
       - name: Fetch mbedTLS for the HTTPS version check
         run: |
           set -euo pipefail
@@ -74,6 +100,7 @@ jobs:
           git -C third_party/mbedtls submodule update --init --depth 1
           git -C third_party/mbedtls rev-parse HEAD
 
+        if: steps.guard.outputs.skip != 'true'
       - name: Build NFDriverLoader with the NDK
         run: |
           set -euo pipefail
@@ -96,6 +123,7 @@ jobs:
           file "out/$loader" || true
           (cd out && sha256sum "$loader" > "$loader.sha256")
 
+        if: steps.guard.outputs.skip != 'true'
       - name: Upload loader artifact
         uses: actions/upload-artifact@v4
         with:
@@ -104,6 +132,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+        if: steps.guard.outputs.skip != 'true'
       - name: Create release with rebuilt loader
         id: publish
         env:
@@ -167,6 +196,7 @@ jobs:
             gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" || true
           done
 
+        if: steps.guard.outputs.skip != 'true'
       - name: Delete incomplete release
         if: ${{ (failure() || cancelled()) && steps.publish.outputs.release_id != '' }}
         env:
