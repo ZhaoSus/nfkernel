@@ -2,6 +2,8 @@ name: Build and release kernel modules
 
 on:
   push:
+    branches:
+      - main
     paths-ignore:
       - 'sdk/**'
   pull_request:

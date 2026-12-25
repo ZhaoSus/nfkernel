@@ -2,6 +2,8 @@ name: Rebuild native loader only
 
 on:
   push:
+    branches:
+      - main
     paths:
       - 'sdk/**'
   workflow_dispatch:
