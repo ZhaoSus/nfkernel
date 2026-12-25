@@ -51,7 +51,6 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-        if: steps.guard.outputs.skip != 'true'
       - name: Resolve target release
         id: rel
         run: |
