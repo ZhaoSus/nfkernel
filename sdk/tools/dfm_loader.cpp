@@ -850,7 +850,7 @@ int main(int argc, char** argv) {
                               : loader::load_module_from_directory(directory, params);
     dfm::close();
     if (!ready) {
-        std::fputs("BS load failed; see the error above or logcat -s zskernel.\n", stderr);
+        std::fputs("ZS load failed; see the error above or logcat -s zskernel.\n", stderr);
         return 1;
     }
     std::puts("ZS module loaded; subsequent applications should call dfm::init().");

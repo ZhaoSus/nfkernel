@@ -9,7 +9,7 @@ namespace loader {
  * Returns nullptr for an unsupported release; performs no I/O or loading. */
 const char* module_filename(std::string_view release);
 
-/* Load a raw, unpacked BS .ko file using the original project's symbol
+/* Load a raw, unpacked ZS .ko file using the original project's symbol
  * resolution and one confirmed vermagic retry. Requires module-loading rights.
  * Does not alter ABI CRCs, signatures, the input file or an already loaded module.
  * Returns true only after dfm::init() obtains a working connection. The caller

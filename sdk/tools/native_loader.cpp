@@ -1,5 +1,5 @@
 /*
- * ZSLoaderDriver - self-contained native loader for the bs kernel module.
+ * ZSLoaderDriver - self-contained native loader for the ZS kernel module.
  *
  * The eight per-KMI module images are embedded at build time
  * (dfm_native_modules.h) as zlib-compressed, XOR-obfuscated blobs. They are
@@ -603,7 +603,7 @@ static bool https_get(const char* host, const char* path, std::string* body) {
 
     bool ok_result = false;
     bool handshake_done = false;
-    const char* personal = "bsloader";
+    const char* personal = "zsloader";
     char request[512];
 
     if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
@@ -666,7 +666,7 @@ static bool https_get(const char* host, const char* path, std::string* body) {
 
     if (std::snprintf(request, sizeof(request),
                       "GET %s HTTP/1.1\r\nHost: %s\r\n"
-                      "User-Agent: bsloader/%s\r\nAccept: */*\r\n"
+                      "User-Agent: zsloader/%s\r\nAccept: */*\r\n"
                       "Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
                       path, host, kVersionFull) >= int(sizeof(request))) {
         goto out;
@@ -1017,14 +1017,15 @@ static bool unload_loaded_module() {
     return false;
 }
 
-/* Versions before the rename loaded a module named "bs". Two copies would
- * install the same kprobes/text hooks, so refuse to stack them. */
+/* Legacy compatibility: very old builds loaded a kernel module whose literal
+ * name was "bs". That module name is intentionally preserved for detection;
+ * two copies would install the same kprobes/text hooks, so refuse to stack them. */
 static bool legacy_module_loaded() {
     return proc_module_present("bs");
 }
 
-/* Older builds were shipped as "bs" (pre-rename); it must be gone before "dfm"
- * is loaded or duplicate hooks would be installed. */
+/* An old "bs" module must be gone before "dfm" is loaded, otherwise duplicate
+ * hooks would be installed. The literal name is historical protocol. */
 static bool unload_legacy_modules() {
     if (proc_module_present("bs"))
         (void)syscall(__NR_delete_module, "bs", kO_NONBLOCK);
@@ -1336,9 +1337,9 @@ static int load_kmi(const char* kmi, const std::string& params,
         return kExitFailure;
     }
     if (!is_module_loaded() && legacy_module_loaded()) {
-        info("检测到旧版 bs 模块，先尝试卸载...");
+        info("检测到旧版驱动模块（历史名 bs），先尝试卸载...");
         if (!unload_legacy_modules()) {
-            err("旧版 bs 模块仍在运行，请先重启设备再加载新版本");
+            err("旧版驱动模块（历史名 bs）仍在运行，请先重启设备再加载新版本");
             err("否则新旧两个模块会重复安装钩子，可能不稳定");
             return kExitFailure;
         }
