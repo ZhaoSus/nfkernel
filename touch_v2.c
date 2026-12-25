@@ -220,7 +220,8 @@ static int touch_v2_input_inject_event_pre(struct kprobe *p,
     unsigned int type = (unsigned int)regs->regs[1];
     unsigned int code = (unsigned int)regs->regs[2];
 
-    touch_v2_cache_panel(handle->dev);
+    if (handle)
+        touch_v2_cache_panel(handle->dev);
 
     if (handle && type == EV_SYN && code == SYN_REPORT)
         touch_v2_flush_on_sync(handle->dev);
