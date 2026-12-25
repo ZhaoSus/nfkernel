@@ -132,6 +132,7 @@ static atomic64_t dfm_gyro_direct_events = ATOMIC64_INIT(0);
 static unsigned int dfm_gyro_direct_fail_streak;
 static unsigned int dfm_gyro_direct_idle_scans;
 static u64 dfm_gyro_direct_last_ts;
+static unsigned long dfm_gyro_direct_retry_after;
 
 static void dfm_gyro_direct_work_fn(struct work_struct *work);
 static void dfm_gyro_direct_release_resources(void);
@@ -350,62 +351,13 @@ static int dfm_gyro_direct_find_range(struct task_struct *task,
 			return 0;
 		}
 	}
-	/* No gyro event yet: the game may still be creating the direct
-	 * channel.  Attach to one candidate mapping and let the worker look
-	 * for a real gyro record; the worker only writes records that pass
-	 * the full version/sensor/type/timestamp check, and gives up after a
-	 * short idle period if this is just an unrelated ashmem buffer. */
-	if (nr) {
-		unsigned int best = nr;
+	/* Never guess a "likely" queue.  A graphics dma-buf often has the
+	 * same alignment and is much larger than a sensor queue; attaching to
+	 * it gains nothing and risks touching unrelated display memory.  Only
+	 * a mapping whose bytes already decode as two consecutive gyroscope
+	 * records is accepted.  If the game creates the direct channel after
+	 * SET, a later SET retries (throttled below). */
 
-		*base_off = 0;
-		*base_known = false;
-		/*
-		 * The direct queue size is a whole number of sensor_event_t
-		 * records.  A 208 KiB AHardwareBuffer (0x34000) is 2048
-		 * records, while surface/graphics buffers usually are not
-		 * aligned.  Prefer the largest writable aligned candidate
-		 * (queues are usually big enough to hold many events), not
-		 * the smallest mapping.
-		 */
-		for (i = 0; i < nr; i++) {
-			if (!ranges[i].writable || !ranges[i].ahb ||
-			    ranges[i].len % DFM_GYRO_EVENT_SIZE)
-				continue;
-			if (best == nr || ranges[i].len > ranges[best].len)
-				best = i;
-		}
-		if (best == nr) {
-			for (i = 0; i < nr; i++) {
-				if (!ranges[i].writable ||
-				    ranges[i].len % DFM_GYRO_EVENT_SIZE)
-					continue;
-				if (best == nr || ranges[i].len > ranges[best].len)
-					best = i;
-			}
-		}
-		if (best == nr) {
-			for (i = 0; i < nr; i++) {
-				if (!ranges[i].writable)
-					continue;
-				if (best == nr || ranges[i].len > ranges[best].len)
-					best = i;
-			}
-		}
-		if (best == nr) {
-			for (i = 0; i < nr; i++) {
-				if (ranges[i].len % DFM_GYRO_EVENT_SIZE)
-					continue;
-				if (best == nr || ranges[i].len > ranges[best].len)
-					best = i;
-			}
-		}
-		if (best == nr)
-			best = 0;
-		*start = ranges[best].start;
-		*len = ranges[best].len;
-		return 0;
-	}
 	return -ENOENT;
 }
 
@@ -579,6 +531,7 @@ static void dfm_gyro_direct_stop(void)
 	WRITE_ONCE(dfm_gyro_direct_active, false);
 	cancel_delayed_work_sync(&dfm_gyro_direct_work);
 	dfm_gyro_direct_release_resources();
+	WRITE_ONCE(dfm_gyro_direct_retry_after, 0);
 }
 
 static int dfm_gyro_direct_start(pid_t tgid)
@@ -636,6 +589,7 @@ static int dfm_gyro_read32(struct iovec *iov, unsigned int n,
 
 	for (i = 0; i < n; i++) {
 		unsigned long len = iov[i].iov_len;
+		void __user *p;
 
 		if (len > ULONG_MAX - base)
 			return -EFAULT;
@@ -643,9 +597,13 @@ static int dfm_gyro_read32(struct iovec *iov, unsigned int n,
 		 * segments are not guaranteed to be contiguous in user memory. */
 		if (len >= sizeof(val) && off >= base &&
 		    off - base <= len - sizeof(val)) {
-			if (dfm_gyro_copy_from_user(&val,
-					(u32 __user *)((char __user *)iov[i].iov_base +
-						       (off - base)), sizeof(val)))
+			/* MTE heap pointers carry a top-byte tag; untag before
+			 * handing the address to the nofault copy helper. */
+			p = (void __user *)untagged_addr(
+				(unsigned long)((char __user *)iov[i].iov_base +
+						(off - base)));
+			if (dfm_gyro_copy_from_user(&val, (u32 __user *)p,
+						    sizeof(val)))
 				return -EFAULT;
 			*out = val;
 			return 0;
@@ -663,16 +621,20 @@ static int dfm_gyro_write64(struct iovec *iov, unsigned int n,
 
 	for (i = 0; i < n; i++) {
 		unsigned long len = iov[i].iov_len;
+		void __user *p;
 
 		if (len > ULONG_MAX - base)
 			return -EFAULT;
 		/* x/y must be one contiguous 8-byte field in a single segment;
 		 * otherwise a two-step write could leave x modified if y faults. */
 		if (len >= sizeof(val) && off >= base &&
-		    off - base <= len - sizeof(val))
-			return dfm_gyro_copy_to_user(
-				(u64 __user *)((char __user *)iov[i].iov_base +
-					       (off - base)), &val, sizeof(val));
+		    off - base <= len - sizeof(val)) {
+			p = (void __user *)untagged_addr(
+				(unsigned long)((char __user *)iov[i].iov_base +
+						(off - base)));
+			return dfm_gyro_copy_to_user((u64 __user *)p, &val,
+						     sizeof(val));
+		}
 		base += len;
 	}
 	return -EFAULT;
@@ -765,7 +727,11 @@ static int dfm_gyro_entry(struct kretprobe_instance *ri, struct pt_regs *regs,
 
 	if (dfm_gyro_candidates[idx].flat) {
 		ctx->flat = true;
-		ctx->buf = (void __user *)ur->regs[dfm_gyro_candidates[idx].buf_reg];
+		/* Android 14+ MTE heap pointers carry a top-byte tag.  The
+		 * nofault copy helpers do not strip it on every KMI, so keep the
+		 * canonical user address in the context. */
+		ctx->buf = (void __user *)untagged_addr(
+			ur->regs[dfm_gyro_candidates[idx].buf_reg]);
 		ctx->len = (unsigned long)ur->regs[dfm_gyro_candidates[idx].len_reg];
 		if (!ctx->buf || ctx->len < DFM_GYRO_EVENT_SIZE)
 			return 1;
@@ -776,13 +742,15 @@ static int dfm_gyro_entry(struct kretprobe_instance *ri, struct pt_regs *regs,
 
 	/* __arm64_sys_recvmsg(fd, msg, flags): the wrapper's pt_regs pointer
 	 * is x0, so the user msghdr pointer is x1; x2 is the flags value. */
-	if (dfm_gyro_copy_from_user(&umh, (void __user *)ur->regs[1], sizeof(umh)))
+	if (dfm_gyro_copy_from_user(&umh,
+			(void __user *)untagged_addr(ur->regs[1]), sizeof(umh)))
 		return 1;
 	if (!umh.msg_iov || !umh.msg_iovlen || umh.msg_iovlen > DFM_GYRO_IOV_MAX)
 		return 1;
 
 	ctx->flat = false;
-	ctx->iov = umh.msg_iov;
+	ctx->iov = (struct iovec __user *)untagged_addr(
+		(unsigned long)umh.msg_iov);
 	ctx->iovlen = (unsigned int)umh.msg_iovlen;
 	return 0;
 }
@@ -906,6 +874,7 @@ int dfm_gyro_init(void)
 	dfm_gyro_direct_fail_streak = 0;
 	dfm_gyro_direct_idle_scans = 0;
 	dfm_gyro_direct_last_ts = 0;
+	WRITE_ONCE(dfm_gyro_direct_retry_after, 0);
 	WRITE_ONCE(dfm_gyro_direct_active, false);
 	atomic64_set(&dfm_gyro_direct_events, 0);
 	atomic64_set(&dfm_gyro_direct_writes, 0);
@@ -969,8 +938,13 @@ long dfm_gyro_ioctl(void __user *arg)
 		if (same_target) {
 			WRITE_ONCE(dfm_gyro_x_bits, req.x_bits);
 			WRITE_ONCE(dfm_gyro_y_bits, req.y_bits);
-			if (!READ_ONCE(dfm_gyro_direct_active))
-				(void)dfm_gyro_direct_start(req.pid);
+			if (!READ_ONCE(dfm_gyro_direct_active) &&
+			    time_after_eq(jiffies,
+					  READ_ONCE(dfm_gyro_direct_retry_after))) {
+				if (dfm_gyro_direct_start(req.pid))
+					WRITE_ONCE(dfm_gyro_direct_retry_after,
+						   jiffies + msecs_to_jiffies(2000));
+			}
 			break;
 		}
 		{
