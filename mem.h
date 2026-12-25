@@ -30,6 +30,7 @@ long mem_read_ctx_read(struct mem_read_ctx *ctx, uint64_t addr,
 void mem_read_ctx_release(struct mem_read_ctx *ctx);
 long mem_read_kernel(pid_t pid, uint64_t addr, void *buf, size_t size);
 long mem_write_kernel(pid_t pid, uint64_t addr, const void *buf, size_t size);
+long mem_read_batch(void __user *arg);
 long mem_get_tls(void __user *arg);
 long mem_get_thread_tid(void __user *arg);
 long mem_get_thread_tids(void __user *arg);
