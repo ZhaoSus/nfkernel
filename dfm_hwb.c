@@ -104,6 +104,12 @@ static atomic_t g_hwb_finish_returns_inflight = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(g_hwb_finish_return_wait);
 /* CPUs on which this module enabled the self-hosted debug registers. */
 static DECLARE_BITMAP(g_hwb_dbg_dirty, NR_CPUS);
+/* Slots this module claimed on each CPU.  A matching BCR/VCR pair alone is
+ * not ownership evidence: perf/ptrace may program the identical pattern. */
+static DECLARE_BITMAP(g_hwb_brp_owned, NR_CPUS * DFM_HWB_MAX_HW_SLOTS);
+static DECLARE_BITMAP(g_hwb_wrp_owned, NR_CPUS * DFM_HWB_MAX_HW_SLOTS);
+#define DFM_HWB_OWNED_BITMAP(cpu, slot) \
+    ((unsigned long)(cpu) * DFM_HWB_MAX_HW_SLOTS + (unsigned long)(slot))
 /* Kernel debug-monitor entry points keep per-CPU MDE/KDE refcounts used by
  * perf and ptrace.  Raw MDSCR writes bypass those counts and can disable
  * another debugger's monitors.  Resolve the native helpers when available. */
@@ -1298,13 +1304,17 @@ static void dfm_hwb_disable_matching_brp(uint64_t addr, uint64_t ctrl,
 {
     int s;
 
+    int cpu = raw_smp_processor_id();
     for (s = 0; s < num_slots; s++) {
+        if (!test_bit(DFM_HWB_OWNED_BITMAP(cpu, s), g_hwb_brp_owned))
+            continue;
         if (dfm_hwb_read_dbg_reg(DFM_HWB_DBG_BCR, s) != (ctrl | 0x1ULL))
             continue;
         if (dfm_hwb_read_dbg_reg(DFM_HWB_DBG_BVR, s) != addr)
             continue;
         dfm_hwb_write_dbg_reg(DFM_HWB_DBG_BCR, s, 0);
         dfm_hwb_write_dbg_reg(DFM_HWB_DBG_BVR, s, 0);
+        clear_bit(DFM_HWB_OWNED_BITMAP(cpu, s), g_hwb_brp_owned);
     }
 }
 
@@ -1313,13 +1323,17 @@ static void dfm_hwb_disable_matching_wrp(uint64_t addr, uint64_t ctrl,
 {
     int s;
 
+    int cpu = raw_smp_processor_id();
     for (s = 0; s < num_slots; s++) {
+        if (!test_bit(DFM_HWB_OWNED_BITMAP(cpu, s), g_hwb_wrp_owned))
+            continue;
         if (dfm_hwb_read_dbg_reg(DFM_HWB_DBG_WCR, s) != (ctrl | 0x1ULL))
             continue;
         if (dfm_hwb_read_dbg_reg(DFM_HWB_DBG_WVR, s) != addr)
             continue;
         dfm_hwb_write_dbg_reg(DFM_HWB_DBG_WCR, s, 0);
         dfm_hwb_write_dbg_reg(DFM_HWB_DBG_WVR, s, 0);
+        clear_bit(DFM_HWB_OWNED_BITMAP(cpu, s), g_hwb_wrp_owned);
     }
 }
 
@@ -1411,6 +1425,10 @@ static void dfm_hwb_install_current_cpu_locked(void)
                 continue;
             dfm_hwb_write_dbg_reg(reg_addr, s, addr);
             dfm_hwb_write_dbg_reg(reg_ctrl, s, want);
+            if (is_exec)
+                set_bit(DFM_HWB_OWNED_BITMAP(raw_smp_processor_id(), s), g_hwb_brp_owned);
+            else
+                set_bit(DFM_HWB_OWNED_BITMAP(raw_smp_processor_id(), s), g_hwb_wrp_owned);
             break;
         }
     }

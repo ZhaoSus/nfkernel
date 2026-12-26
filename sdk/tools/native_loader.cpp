@@ -1407,6 +1407,13 @@ static int unload_module() {
         err("内核模块未加载");
         return kExitFailure;
     }
+    if (is_module_loaded()) {
+        const LoadedDfmOwner owner = detect_loaded_dfm_owner();
+        if (owner == kLoadedForeign) {
+            err("检测到非本驱动的 dfm 模块，拒绝卸载；请先重启设备并移除对方的 dfm 模块");
+            return kExitFailure;
+        }
+    }
     if (!unload_loaded_module()) {
         const int error = errno;
         std::printf("%s[x] 卸载失败%s %s (%d)\n", kRed, kReset,

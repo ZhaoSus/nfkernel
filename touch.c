@@ -122,7 +122,11 @@ static bool g_touch_read_hook_registered;
 static bool g_touch_proxy_installed;
 /* Set once quiesce has detached the read probe.  A subsequent unload attempt
  * must never let touch_inject re-register it behind the teardown's back. */
-static bool g_touch_hook_quiesced;
+static bool g_touch_hook_quiesced;
+/* Raised while an unload is being prepared; touch_start_read_hook() must not
+ * rearm the probe behind the prepare work's back.  Cleared again if the
+ * prepare work fails, so a failed unload leaves V1 usable. */
+static bool g_touch_unload_preparing;
 static struct input_event g_touch_read_events[TOUCH_MAX_EVENTS];
 static struct touch_event_list g_touch_final_events;
 
@@ -253,11 +257,12 @@ static ssize_t touch_read_proxy(struct file *file, char __user *buf,
     static bool first_down;
     struct evdev_client *client = file->private_data;
     struct input_event *time_template = NULL;
-    int current_slot;
-    int any_active = 0;
-    int num_events;
-    int i;
-    ssize_t ret;
+    int current_slot;
+    int any_active = 0;
+    bool any_dirty = false;
+    int num_events;
+    int i;
+    ssize_t ret;
     size_t copy_size;
 
     if (!client || !g_touch_orig_read)
@@ -302,7 +307,8 @@ static ssize_t touch_read_proxy(struct file *file, char __user *buf,
             (event->code == ABS_MT_TRACKING_ID ||
              event->code == ABS_MT_POSITION_X ||
              event->code == ABS_MT_POSITION_Y)) {
-            g_touch_slots[current_slot].dirty = true;
+            g_touch_slots[current_slot].dirty = true;
+            any_dirty = true;
 
             if (event->code == ABS_MT_TRACKING_ID) {
                 g_touch_slots[current_slot].tracking_id = event->value;
@@ -323,9 +329,15 @@ static ssize_t touch_read_proxy(struct file *file, char __user *buf,
     g_touch_current_slot = current_slot;
     time_template = &g_touch_read_events[0];
 
-    for (i = 0; i < TOUCH_MAX_SLOTS; ++i) {
-        if (!g_touch_slots[i].dirty)
-            continue;
+    if (!any_dirty) {
+        /* Real input with no injected slot updates: return the original
+         * frame verbatim instead of replacing it with a lone SYN packet. */
+        goto out_read;
+    }
+
+    for (i = 0; i < TOUCH_MAX_SLOTS; ++i) {
+        if (!g_touch_slots[i].dirty)
+            continue;
 
         if (g_touch_device_caps.has_mt_slot) {
             touch_append_event(&g_touch_final_events, time_template,
@@ -668,9 +680,9 @@ static int touch_start_read_hook(void)
     int ret = 0;
 
     mutex_lock(&g_touch_hook_lock);
-    if (g_touch_hook_quiesced) {
-        ret = -EAGAIN;
-        goto out;
+    if (g_touch_hook_quiesced || g_touch_unload_preparing) {
+        ret = -EAGAIN;
+        goto out;
     }
     if (READ_ONCE(g_touch_proxy_installed) || g_touch_read_hook_registered)
         goto out;
@@ -845,8 +857,10 @@ int touch_quiesce_read_hook(void)
          * the module pinned and let a later attempt retry. */
         if (READ_ONCE(g_touch_proxy_installed))
             ret = -EBUSY;
-        else
+        else {
             g_touch_hook_quiesced = true;
+            g_touch_unload_preparing = true;
+        }
     }
     mutex_unlock(&g_touch_hook_lock);
 
@@ -855,6 +869,14 @@ int touch_quiesce_read_hook(void)
     return ret;
 }
 
+void touch_abort_unload(void)
+{
+    mutex_lock(&g_touch_hook_lock);
+    g_touch_hook_quiesced = false;
+    g_touch_unload_preparing = false;
+    mutex_unlock(&g_touch_hook_lock);
+}
+
 void touch_exit(void)
 
 {

@@ -440,8 +440,13 @@ static void prepare_unload_workfn(struct work_struct *work)
     if (!ret)
         dfm_sf_avc_exit();
 done:
-    if (ret)
+    if (ret) {
+        /* A partially prepared unload must not leave admission closed or
+         * V1 permanently quiesced; let a later request retry normally. */
+        touch_abort_unload();
+        set_install_admission(true);
         pr_warn("unload preparation failed: %d\n", ret);
+    }
     g_unload_result = ret;
     complete(&g_unload_done);
 }
