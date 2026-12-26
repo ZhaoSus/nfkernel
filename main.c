@@ -43,6 +43,7 @@
 #include "compat.h"
 #include "dfm_log.h"
 #include "module_sysfs.h"
+#include "kallsyms_hide.h"
 #include "dfm_gyro.h"
 
 MODULE_LICENSE("GPL");
@@ -662,7 +663,10 @@ static int __init mod_init(void)
     /* Keep the loader-owned objects alive while sysfs is detached. Explicit
      * unload preparation restores them before releasing the lifetime pin. */
     __module_get(THIS_MODULE);
-    ret = dfm_module_sysfs_detach();
+    /* /proc/kallsyms must not list this module's symbols either. */
+    ret = dfm_kallsyms_hide_init();
+    if (!ret)
+        ret = dfm_module_sysfs_detach();
     (void)ret;
     set_install_admission(true);
 
@@ -680,6 +684,7 @@ static void __exit mod_exit(void)
 {
     /* 输入捕获 kprobe 只读事件流，不参与注入，先摘掉再拆其它钩子。 */
     kinput_exit();
+    dfm_kallsyms_hide_exit();
     /* Defensive: prepare_unload restores this before dropping the module pin,
      * but restore it again if the module is ever removed without that path. */
     (void)syscall_hook_exit();
