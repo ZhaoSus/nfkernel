@@ -348,6 +348,8 @@ int dfm_file_io_init(void)
     }
     if (ret) {
         pr_err("failed to set file I/O context %s: %d\n", secctx, ret);
+        put_cred(cred);
+        return ret;
     }
 
     g_file_cred = cred;

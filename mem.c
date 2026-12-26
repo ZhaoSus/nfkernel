@@ -355,9 +355,10 @@ long mem_get_module_path(void __user *arg)
                 const char *name = vma->vm_file->f_path.dentry->d_name.name;
                 if (strstr(name, req.name)) {
                     char *p = d_path(&vma->vm_file->f_path, pathbuf, sizeof(pathbuf));
-                    if (!IS_ERR(p))
-                        strscpy(req.out_path, p, sizeof(req.out_path));
-                    found = 1;   /* first filename match wins, like get_module_base */
+                    if (IS_ERR(p))
+                        continue;
+                    strscpy(req.out_path, p, sizeof(req.out_path));
+                    found = 1;   /* first resolvable filename match wins */
                     break;
                 }
             }
@@ -369,8 +370,9 @@ long mem_get_module_path(void __user *arg)
             const char *name = vma->vm_file->f_path.dentry->d_name.name;
             if (strstr(name, req.name)) {
                 char *p = d_path(&vma->vm_file->f_path, pathbuf, sizeof(pathbuf));
-                if (!IS_ERR(p))
-                    strscpy(req.out_path, p, sizeof(req.out_path));
+                if (IS_ERR(p))
+                    continue;
+                strscpy(req.out_path, p, sizeof(req.out_path));
                 found = 1;
                 break;
             }

@@ -618,6 +618,15 @@ static void touch_v2_cache_panel(struct input_dev *dev)
         return;
 
     spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
+    /* Never switch/reset slots in the middle of an injected gesture.  Input
+     * stacks may create another touchscreen-looking device dynamically; it
+     * must not orphan or release contacts on the panel we are driving. */
+    if (g_touch_v2_panel_dev && g_touch_v2_panel_dev != dev &&
+        (g_touch_v2_event_count || g_touch_v2_pace_down ||
+         g_touch_v2_btn_owned || touch_v2_any_panel_down_locked())) {
+        spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
+        return;
+    }
     if (g_touch_v2_panel_dev && g_touch_v2_panel_dev != dev &&
         g_touch_v2_retired_count >= TOUCH_V2_RETIRED_MAX) {
         spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
@@ -1120,18 +1129,26 @@ void touch_v2_kick(void)
  * unknown or uninitialised.  aim.c skips the tick and reports -EAGAIN. */
 bool touch_v2_panel_range(int *xmin, int *xmax, int *ymin, int *ymax)
 {
+    unsigned long flags;
     int ax_min, ax_max, ay_min, ay_max;
 
     if (!xmin || !xmax || !ymin || !ymax)
         return false;
-    if (!READ_ONCE(g_touch_v2_initialized) ||
-        !READ_ONCE(g_touch_v2_panel_ready))
-        return false;
 
+    /* Coordinate axes and ready are published together by cache_panel()
+     * from atomic kprobe context; take the same lock for a coherent snapshot
+     * while another input device is being recognized. */
+    spin_lock_irqsave(&g_touch_v2_pool_lock, flags);
+    if (!READ_ONCE(g_touch_v2_initialized) ||
+        !READ_ONCE(g_touch_v2_panel_ready)) {
+        spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
+        return false;
+    }
     ax_min = g_touch_v2_panel_x_min;
     ax_max = g_touch_v2_panel_x_max;
     ay_min = g_touch_v2_panel_y_min;
     ay_max = g_touch_v2_panel_y_max;
+    spin_unlock_irqrestore(&g_touch_v2_pool_lock, flags);
 
     if (ax_max <= ax_min || ay_max <= ay_min)
         return false;

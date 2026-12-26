@@ -104,6 +104,11 @@ static atomic_t g_hwb_finish_returns_inflight = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(g_hwb_finish_return_wait);
 /* CPUs on which this module enabled the self-hosted debug registers. */
 static DECLARE_BITMAP(g_hwb_dbg_dirty, NR_CPUS);
+/* Kernel debug-monitor entry points keep per-CPU MDE/KDE refcounts used by
+ * perf and ptrace.  Raw MDSCR writes bypass those counts and can disable
+ * another debugger's monitors.  Resolve the native helpers when available. */
+static void (*g_hwb_enable_debug_monitors)(int el);
+static void (*g_hwb_disable_debug_monitors)(int el);
 static void dfm_hwb_disarm_workfn(struct work_struct *work);
 static DECLARE_WORK(g_hwb_disarm_work, dfm_hwb_disarm_workfn);
 
@@ -351,6 +356,10 @@ static void dfm_hwb_enable_cpu(void)
                  :
                  :
                  : "memory");
+    if (g_hwb_enable_debug_monitors) {
+        g_hwb_enable_debug_monitors(0); /* DBG_ACTIVE_EL0 */
+        return;
+    }
 
     asm volatile("mrs %[val], mdscr_el1\n\t"
                  "orr %[val], %[val], %[mask]\n\t"
@@ -364,6 +373,11 @@ static void dfm_hwb_enable_cpu(void)
 static void dfm_hwb_disable_cpu(void)
 {
     uint64_t mdscr;
+
+    if (g_hwb_disable_debug_monitors) {
+        g_hwb_disable_debug_monitors(0); /* DBG_ACTIVE_EL0 */
+        return;
+    }
 
     asm volatile("mrs %[val], mdscr_el1\n\t"
                  "bic %[val], %[val], %[mask]\n\t"
@@ -1351,8 +1365,8 @@ static void dfm_hwb_install_current_cpu_locked(void)
     num_brps = dfm_hwb_get_brps();
     num_wrps = dfm_hwb_get_wrps();
 
-    dfm_hwb_enable_cpu();
-    set_bit(raw_smp_processor_id(), g_hwb_dbg_dirty);
+    if (!test_and_set_bit(raw_smp_processor_id(), g_hwb_dbg_dirty))
+        dfm_hwb_enable_cpu();
 
     for (i = 0; i < g_hwb.point_count; i++) {
         uint64_t addr;
@@ -1689,8 +1703,9 @@ static int dfm_hwb_finish_task_switch_work(struct pt_regs *hook_regs)
         return 0;
 
     target_tid = READ_ONCE(g_hwb.target_tid);
-    prev = (struct task_struct *)hook_regs->regs[1];
-    /* finish_task_switch(rq=x0, prev=x1): only care about our target. */
+    prev = (struct task_struct *)hook_regs->regs[0];
+    /* finish_task_switch(prev=x0) is a one-argument function; x1 is not an
+     * argument and may contain arbitrary stale register state. */
     if (current->pid != target_tid &&
         (!prev || READ_ONCE(prev->pid) != target_tid))
         return 0;
@@ -2023,6 +2038,10 @@ long dfm_hwb_set(struct file *owner, void __user *arg)
         return -ENOSPC;
 
     mutex_lock(&g_hwb_mutex);
+    if (!g_hwb_enable_debug_monitors)
+        g_hwb_enable_debug_monitors = (void *)kallsyms_lookup_name("enable_debug_monitors");
+    if (!g_hwb_disable_debug_monitors)
+        g_hwb_disable_debug_monitors = (void *)kallsyms_lookup_name("disable_debug_monitors");
 
     ret = dfm_hwb_stop_locked();
     if (ret)

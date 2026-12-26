@@ -120,6 +120,9 @@ static const struct file_operations *g_touch_original_fops;
 static struct file_operations g_touch_proxy_fops;
 static bool g_touch_read_hook_registered;
 static bool g_touch_proxy_installed;
+/* Set once quiesce has detached the read probe.  A subsequent unload attempt
+ * must never let touch_inject re-register it behind the teardown's back. */
+static bool g_touch_hook_quiesced;
 static struct input_event g_touch_read_events[TOUCH_MAX_EVENTS];
 static struct touch_event_list g_touch_final_events;
 
@@ -416,18 +419,33 @@ static struct kprobe g_touch_read_kprobe;
 
 static int touch_proxy_release(struct inode *inode, struct file *file)
 {
-    const struct file_operations *original = g_touch_original_fops;
+    const struct file_operations *original;
+    unsigned long flags;
     int ret = 0;
+
+    /* Drain the one-shot installer while proxy_installed still rejects new
+     * patches.  From here on a later touch_inject can register the probe
+     * again, so closing a proxied fd no longer bricks V1 for the module's
+     * lifetime. */
+    cancel_work_sync(&g_touch_stop_read_work);
+
+    spin_lock_irqsave(&g_touch_binding_lock, flags);
+    original = g_touch_original_fops;
+    g_touch_original_fops = NULL;
+    g_touch_orig_read = NULL;
+    g_touch_proxy_installed = false;
+    spin_unlock_irqrestore(&g_touch_binding_lock, flags);
 
     mutex_lock(&g_touch_lock);
     g_touch_input_dev = NULL;
     g_touch_status.installed = 0;
     mutex_unlock(&g_touch_lock);
-    if (original->release)
+    if (original && original->release)
         ret = original->release(inode, file);
     /* Keep the original file's ownership reference until its release runs.
      * The VFS drops the proxy's separate reference after we return. */
-    fops_put(original);
+    if (original)
+        fops_put(original);
     return ret;
 }
 
@@ -576,7 +594,6 @@ static int touch_try_patch_file(struct file *file)
     if (g_touch_proxy_installed) {
         g_touch_status.last_reject_reason = TOUCH_REJECT_INSTALLED;
         spin_unlock_irqrestore(&g_touch_binding_lock, flags);
-        schedule_work(&g_touch_stop_read_work);
         return 0;
     }
     if (READ_ONCE(file->f_op) != original || !try_module_get(THIS_MODULE)) {
@@ -650,6 +667,10 @@ static int touch_start_read_hook(void)
     int ret = 0;
 
     mutex_lock(&g_touch_hook_lock);
+    if (g_touch_hook_quiesced) {
+        ret = -EAGAIN;
+        goto out;
+    }
     if (READ_ONCE(g_touch_proxy_installed) || g_touch_read_hook_registered)
         goto out;
 
@@ -723,14 +744,16 @@ long touch_inject(int slot, int x, int y, int down)
     mutex_lock(&g_touch_lock);
     touch_init_slots_locked();
 
+    /* A released V1 proxy re-enables future opens on the next injection
+     * request; register the probe again only when no proxy is still live. */
+    ret = touch_start_read_hook();
+    if (ret < 0)
+        goto out;
+
     if (!READ_ONCE(g_touch_input_dev)) {
         ret = -EAGAIN;
         goto out;
     }
-
-    ret = touch_start_read_hook();
-    if (ret < 0)
-        goto out;
 
     if (down)
         ret = touch_move_slot_locked(slot, x, y);
@@ -812,11 +835,19 @@ int touch_quiesce_read_hook(void)
      * -EBUSY anyway, otherwise new opens stop being patched and
      * touch_start_read_hook() refuses to register the hook again while the
      * proxy is installed. */
-    if (READ_ONCE(g_touch_status.installed))
+    if (READ_ONCE(g_touch_status.installed)) {
         ret = -EBUSY;
-    else
+    } else {
         touch_unregister_read_hook_now();
-    mutex_unlock(&g_touch_hook_lock);
+        /* unregister_kprobe() waits for an in-flight handler.  It may just
+         * have installed a proxy after our first check, in which case keep
+         * the module pinned and let a later attempt retry. */
+        if (READ_ONCE(g_touch_proxy_installed))
+            ret = -EBUSY;
+        else
+            g_touch_hook_quiesced = true;
+    }
+    mutex_unlock(&g_touch_hook_lock);
 
     /* The probe can no longer queue work. */
     cancel_work_sync(&g_touch_stop_read_work);

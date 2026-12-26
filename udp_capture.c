@@ -405,23 +405,23 @@ long udp_capture_bind_fd(void __user *arg)
     mutex_lock(&g_udp_read_lock);
     if (!g_udp_enabled || g_udp_pid != req.pid) {
         ret = -ESTALE;
-        goto failed;
+        goto done;
     }
     task = udp_resolve_task(req.pid);
     if (!task || task_tgid(task) != g_udp_identity) {
         ret = -ESRCH;
-        goto failed;
+        goto done;
     }
     if (!g_udp_get_task_file)
         g_udp_get_task_file = (void *)kallsyms_lookup_name("fget_task");
     if (!g_udp_get_task_file || !dfm_sock_from_file) {
         ret = -EOPNOTSUPP;
-        goto failed;
+        goto done;
     }
     file = udp_get_task_file(task, (unsigned int)req.target_fd);
     if (!file) {
         ret = -EBADF;
-        goto failed;
+        goto done;
     }
     socket = udp_file_socket(file);
     sk = socket ? READ_ONCE(socket->sk) : NULL;
@@ -431,7 +431,7 @@ long udp_capture_bind_fd(void __user *arg)
          READ_ONCE(sk->sk_family) != AF_INET6) ||
         from_kuid_munged(&init_user_ns, sk->sk_uid) != g_udp_uid) {
         ret = -ENOTSOCK;
-        goto failed;
+        goto done;
     }
     sock_hold(sk);
     spin_lock_irqsave(&g_udp_lock, flags);
@@ -449,8 +449,6 @@ long udp_capture_bind_fd(void __user *arg)
     req.out_cutover_ns = ktime_get_ns();
     spin_unlock_irqrestore(&g_udp_lock, flags);
     goto done;
-failed:
-    udp_stop_locked();
 done:
     if (old_socket)
         sock_put(old_socket);

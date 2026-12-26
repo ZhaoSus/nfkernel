@@ -391,14 +391,12 @@ static int expose_unload_controls(void)
 static int stop_new_installs(void)
 {
     unsigned long flags;
-    bool was_accepting;
 
     spin_lock_irqsave(&g_install_lock, flags);
     if (g_install_users || atomic_read(&g_driver_files)) {
         spin_unlock_irqrestore(&g_install_lock, flags);
         return -EBUSY;
     }
-    was_accepting = g_accept_installs;
     g_accept_installs = false;
     spin_unlock_irqrestore(&g_install_lock, flags);
 
@@ -406,7 +404,7 @@ static int stop_new_installs(void)
         return 0;
 
     /* An existing session or an input release still needs to finish. */
-    set_install_admission(was_accepting);
+    set_install_admission(true);
     return -EBUSY;
 }
 
@@ -414,13 +412,15 @@ static void prepare_unload_workfn(struct work_struct *work)
 {
     int ret;
 
-    /* 卸载准备第一件事：停 aim 线程并等它退出，保证之后没有线程还在注入
-     * touch 的槽位/事件池。 */
-    aim_on_prepare_unload();
-
+    /* V1 may still own the read hook while touch is active; quiesce it first
+     * so a rejected unload leaves AIM running.  Once it succeeds no new V1
+     * proxy can be installed, then stop the AIM thread before tearing down
+     * the input backends it uses. */
     ret = touch_quiesce_read_hook();
     if (ret)
         goto done;
+
+    aim_on_prepare_unload();
     g_unload_started = true;
     ret = dfm_hwb_clear();
     if (!ret)
@@ -475,8 +475,10 @@ static int prepare_unload_set(const char *value, const struct kernel_param *para
         goto out;
     if (!g_unload_work_queued) {
         ret = stop_new_installs();
-        if (ret)
+        if (ret) {
+            set_install_admission(true);
             goto out;
+        }
         reinit_completion(&g_unload_done);
         g_unload_work_queued = true;
         queue_work(system_unbound_wq, &g_unload_work);
