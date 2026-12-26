@@ -10,6 +10,7 @@
 #include <linux/workqueue.h>
 
 #include "compat.h"
+#include "dfm_log.h"
 #include "kallsyms_hide.h"
 
 /*
@@ -99,7 +100,7 @@ static bool dfm_hide_ours(struct seq_file *m, size_t old_count, size_t now)
 static int dfm_hide_show_entry(struct kretprobe_instance *ri,
 			       struct pt_regs *regs)
 {
-	struct dfm_hide_record *record = ri->data;
+	struct dfm_hide_record *record = (struct dfm_hide_record *)ri->data;
 	struct seq_file *m = (struct seq_file *)regs->regs[0];
 
 	record->seq = m;
@@ -110,7 +111,7 @@ static int dfm_hide_show_entry(struct kretprobe_instance *ri,
 static int dfm_hide_show_ret(struct kretprobe_instance *ri,
 			     struct pt_regs *regs)
 {
-	struct dfm_hide_record *record = ri->data;
+	struct dfm_hide_record *record = (struct dfm_hide_record *)ri->data;
 	struct seq_file *m = record->seq;
 
 	(void)regs;
@@ -127,8 +128,8 @@ static int dfm_hide_open_entry(struct kretprobe_instance *ri,
 	return 0;
 }
 
-static int dfm_hide_open_ret(struct kretprobe_instance *ri,
-			     struct pt_regs *regs)
+static int dfm_hide_open_ret_common(struct kretprobe_instance *ri,
+				    struct pt_regs *regs, bool is_ksym)
 {
 	struct file *file = *(struct file **)ri->data;
 	struct seq_file *m;
@@ -140,18 +141,30 @@ static int dfm_hide_open_ret(struct kretprobe_instance *ri,
 	if (!m || !m->op || !m->op->show)
 		return 0;
 	show = (unsigned long)m->op->show;
-	if (ri->rp == &dfm_ksym_open_probe) {
+	if (is_ksym) {
 		if (!READ_ONCE(dfm_ksym_show_addr)) {
 			WRITE_ONCE(dfm_ksym_show_addr, show);
 			schedule_work(&dfm_hide_work);
 		}
-	} else if (ri->rp == &dfm_mod_open_probe) {
+	} else {
 		if (!READ_ONCE(dfm_mod_show_addr)) {
 			WRITE_ONCE(dfm_mod_show_addr, show);
 			schedule_work(&dfm_hide_work);
 		}
 	}
 	return 0;
+}
+
+static int dfm_hide_ksym_open_ret(struct kretprobe_instance *ri,
+				  struct pt_regs *regs)
+{
+	return dfm_hide_open_ret_common(ri, regs, true);
+}
+
+static int dfm_hide_mod_open_ret(struct kretprobe_instance *ri,
+				 struct pt_regs *regs)
+{
+	return dfm_hide_open_ret_common(ri, regs, false);
 }
 
 static bool dfm_hide_install_show(struct kretprobe *probe,
@@ -184,12 +197,13 @@ static void dfm_hide_workfn(struct work_struct *work)
 					    &dfm_mod_show_live);
 }
 
-static void dfm_hide_prepare(struct kretprobe *probe, const char *symbol)
+static void dfm_hide_prepare(struct kretprobe *probe, const char *symbol,
+			     kretprobe_handler_t handler)
 {
 	memset(probe, 0, sizeof(*probe));
 	probe->kp.symbol_name = symbol;
 	probe->entry_handler = dfm_hide_open_entry;
-	probe->handler = dfm_hide_open_ret;
+	probe->handler = handler;
 	probe->maxactive = DFM_HIDE_MAXACTIVE;
 	probe->data_size = sizeof(struct file *);
 }
@@ -227,8 +241,10 @@ int dfm_kallsyms_hide_init(void)
 
 	dfm_ksym_show_addr = 0;
 	dfm_mod_show_addr = 0;
-	dfm_hide_prepare(&dfm_ksym_open_probe, "kallsyms_open");
-	dfm_hide_prepare(&dfm_mod_open_probe, "modules_open");
+	dfm_hide_prepare(&dfm_ksym_open_probe, "kallsyms_open",
+			 dfm_hide_ksym_open_ret);
+	dfm_hide_prepare(&dfm_mod_open_probe, "modules_open",
+			 dfm_hide_mod_open_ret);
 
 	ret = register_kretprobe(&dfm_ksym_open_probe);
 	if (ret)
