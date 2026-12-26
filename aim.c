@@ -55,11 +55,11 @@ static struct aim_targets_req g_aim_targets;
 static struct aim_status g_aim_status;
 
 static struct task_struct *g_aim_task;
-static wait_queue_head_t g_aim_wait;
+static wait_queue_head_t state_wait;
 static bool g_aim_initialized;
 /* prepare_unload/aim_exit 已经要求线程停止；tick 看到后不再注入。 */
 static bool g_aim_stopping;
-/* 没有驱动句柄/aim 未启用时线程睡在 g_aim_wait 上，AIM_IOC_CONFIG(enabled=1)
+/* 没有驱动句柄/aim 未启用时线程睡在 state_wait 上，AIM_IOC_CONFIG(enabled=1)
  * 才唤醒，避免模块加载后无人使用时也每 8ms 空转。 */
 static bool g_aim_suspended = true;
 
@@ -588,7 +588,7 @@ static int aim_thread_fn(void *unused)
             interval_us = AIM_INTERVAL_MAX_US;
 
         if (suspended)
-            wait_event_interruptible(g_aim_wait,
+            wait_event_interruptible(state_wait,
                 READ_ONCE(g_aim_stopping) ||
                 !READ_ONCE(g_aim_suspended) ||
                 kthread_should_stop());
@@ -603,7 +603,7 @@ int aim_init(void)
 {
     struct task_struct *task;
 
-    init_waitqueue_head(&g_aim_wait);
+    init_waitqueue_head(&state_wait);
 
     mutex_lock(&g_aim_lock);
     if (g_aim_initialized) {
@@ -679,7 +679,7 @@ void aim_exit(void)
     g_aim_task = NULL;
     mutex_unlock(&g_aim_lock);
 
-    wake_up_interruptible(&g_aim_wait);
+    wake_up_interruptible(&state_wait);
     if (task)
         kthread_stop(task);
 
@@ -734,7 +734,7 @@ void aim_on_prepare_unload(void)
     g_aim_task = NULL;
     mutex_unlock(&g_aim_lock);
 
-    wake_up_interruptible(&g_aim_wait);
+    wake_up_interruptible(&state_wait);
     if (task)
         kthread_stop(task);
 
@@ -871,7 +871,7 @@ long aim_ioctl_config(void __user *arg)
     /* 关闭自瞄但还有旧槽位 pending 抬手时保持线程运行，好让它把抬起补完。 */
     g_aim_suspended = req.enabled == 0 && !g_aim_orphan_pending;
     if (req.enabled || g_aim_orphan_pending)
-        wake_up_interruptible(&g_aim_wait);
+        wake_up_interruptible(&state_wait);
     mutex_unlock(&g_aim_lock);
     return 0;
 }
