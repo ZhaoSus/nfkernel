@@ -438,7 +438,7 @@ static void prepare_unload_workfn(struct work_struct *work)
             synchronize_rcu();
     }
     if (!ret)
-        ret = dfm_sf_avc_exit();
+        dfm_sf_avc_exit();
     if (ret)
         goto done;
 
