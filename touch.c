@@ -417,6 +417,9 @@ out_read:
 
 static struct kprobe g_touch_read_kprobe;
 
+static void touch_stop_read_workfn(struct work_struct *work);
+static DECLARE_WORK(g_touch_stop_read_work, touch_stop_read_workfn);
+
 static int touch_proxy_release(struct inode *inode, struct file *file)
 {
     const struct file_operations *original;
@@ -464,8 +467,6 @@ static void touch_stop_read_workfn(struct work_struct *work)
     touch_unregister_read_hook_now();
     mutex_unlock(&g_touch_hook_lock);
 }
-
-static DECLARE_WORK(g_touch_stop_read_work, touch_stop_read_workfn);
 
 /* Reject-reason codes mirrored in struct touch_status.last_reject_reason.
  * Keep 0=none / 1..N=reasons stable — user side compares by number. */
