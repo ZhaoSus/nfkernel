@@ -6,6 +6,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 
+#include "compat.h"
 #include "kallsyms_hide.h"
 
 /* Matches struct trace_print_iter in include/linux/kallsyms.h on the
@@ -47,9 +48,7 @@ int dfm_kallsyms_hide_init(void)
 
 	dfm_fake_iter.sym_name = "printk";
 	dfm_fake_iter.value = kallsyms_lookup_name("printk");
-	if (!dfm_fake_iter.value)
-		dfm_fake_iter.value = (unsigned long)&printk;
-
+	
 	addr = kallsyms_lookup_name("kallsyms_show");
 	if (!addr)
 		return -ENOENT;
