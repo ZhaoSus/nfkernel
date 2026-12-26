@@ -420,8 +420,8 @@ static void prepare_unload_workfn(struct work_struct *work)
     if (ret)
         goto done;
 
-    aim_on_prepare_unload();
-    g_unload_started = true;
+    /* Stop every backend except AIM first.  If any of these steps fails, the
+     * failure path below can abort the unload while AIM is still running. */
     ret = dfm_hwb_clear();
     if (!ret)
         ret = syscall_cpu_clock_exit();
@@ -438,7 +438,14 @@ static void prepare_unload_workfn(struct work_struct *work)
             synchronize_rcu();
     }
     if (!ret)
-        dfm_sf_avc_exit();
+        ret = dfm_sf_avc_exit();
+    if (ret)
+        goto done;
+
+    /* AIM is stopped last: it consumes the touch backend, so a failure in
+     * any earlier step must not leave it permanently shut down. */
+    aim_on_prepare_unload();
+    g_unload_started = true;
 done:
     if (ret) {
         /* A partially prepared unload must not leave admission closed or
