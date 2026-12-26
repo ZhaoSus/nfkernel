@@ -998,37 +998,30 @@ static bool prepare_module_for_unload() {
 }
 
 static bool unload_loaded_module() {
-    if (!is_module_loaded())
-        return true;
+    /*
+     * Once unload has been prepared the driver closes admission and removes
+     * its private syscall hook. is_module_loaded() therefore cannot prove
+     * absence any more: its fd probe fails even while the module still exists.
+     * The return value of delete_module is the authoritative result here.
+     * Do not turn a failed final delete_module into a reported success.
+     */
     if (syscall(__NR_delete_module, "dfm", kO_NONBLOCK) == 0) {
-        for (int i = 0; i < 20 && is_module_loaded(); ++i)
-            usleep(100000);
-        if (!is_module_loaded())
-            return true;
-        errno = EBUSY;
-        return false;
+        return true;
     }
     const int first_error = errno;
     if (first_error == ENOENT)
-        return !is_module_loaded();
+        return true;
     if (!prepare_module_for_unload()) {
         errno = first_error;
         return false;
     }
-    if (syscall(__NR_delete_module, "dfm", kO_NONBLOCK) != 0) {
-        for (int i = 0; i < 20 && is_module_loaded(); ++i)
-            usleep(100000);
-        if (!is_module_loaded())
-            return true;
-        if (errno == ENOENT)
-            errno = first_error;
-        return false;
-    }
-    for (int i = 0; i < 20 && is_module_loaded(); ++i)
-        usleep(100000);
-    if (!is_module_loaded())
+    if (syscall(__NR_delete_module, "dfm", kO_NONBLOCK) == 0)
         return true;
-    errno = EBUSY;
+    const int final_error = errno;
+    /* A concurrent remover may have finished between our prepare and delete. */
+    if (final_error == ENOENT)
+        return true;
+    errno = final_error;
     return false;
 }
 

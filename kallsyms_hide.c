@@ -88,7 +88,7 @@ static bool dfm_hide_ours(struct seq_file *m, size_t old_count, size_t now)
 		after = limit - (i + 1);
 		if (!after)
 			return true;
-		if (after < name_len)
+		if (after <= name_len)
 			return !memcmp(buf + i + 1, name, after);
 		if (!memcmp(buf + i + 1, name, name_len) &&
 		    buf[i + 1 + name_len] == ']')
@@ -210,6 +210,20 @@ static void dfm_hide_prepare(struct kretprobe *probe, const char *symbol,
 
 static void dfm_hide_cleanup(void)
 {
+	/*
+	 * Discovery return handlers can schedule dfm_hide_work.  Quiesce both
+	 * discovery probes first, then cancel the work they may have queued.
+	 * On an init failure path this prevents a late open() from requeueing
+	 * dfm_hide_work after cancel_work_sync() and outliving this module.
+	 */
+	if (dfm_ksym_open_live) {
+		unregister_kretprobe(&dfm_ksym_open_probe);
+		dfm_ksym_open_live = false;
+	}
+	if (dfm_mod_open_live) {
+		unregister_kretprobe(&dfm_mod_open_probe);
+		dfm_mod_open_live = false;
+	}
 	cancel_work_sync(&dfm_hide_work);
 	if (dfm_ksym_show_live) {
 		unregister_kretprobe(&dfm_ksym_show_probe);
@@ -218,14 +232,6 @@ static void dfm_hide_cleanup(void)
 	if (dfm_mod_show_live) {
 		unregister_kretprobe(&dfm_mod_show_probe);
 		dfm_mod_show_live = false;
-	}
-	if (dfm_ksym_open_live) {
-		unregister_kretprobe(&dfm_ksym_open_probe);
-		dfm_ksym_open_live = false;
-	}
-	if (dfm_mod_open_live) {
-		unregister_kretprobe(&dfm_mod_open_probe);
-		dfm_mod_open_live = false;
 	}
 	dfm_ksym_show_addr = 0;
 	dfm_mod_show_addr = 0;
