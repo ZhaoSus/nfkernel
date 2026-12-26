@@ -112,6 +112,10 @@ jobs:
           cp dfm.ko "out/$output"
           llvm-strip --strip-debug "out/$output"
           test -s "out/$output"
+          # Load-time metadata and undefined imports are preserved, but the
+          # shipped image carries no defined symbol names, BTF, compiler
+          # banner or build-id that could fingerprint the module.
+          python3 sdk/tools/scrub_module.py "out/$output"
           cd out
           sha256sum "$output" > "$output.sha256"
 

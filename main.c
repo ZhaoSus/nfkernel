@@ -331,7 +331,7 @@ static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
     tw->cb.func = install_fd_tw_func;
 
     if (task_work_add(current, &tw->cb, TWA_RESUME)) {
-        pr_warn("task_work_add failed\n");
+        dfm_warn("task_work_add failed\n");
         kfree(tw);
         install_put();
     }
@@ -453,7 +453,7 @@ done:
          * V1 permanently quiesced; let a later request retry normally. */
         touch_abort_unload();
         set_install_admission(true);
-        pr_warn("unload preparation failed: %d\n", ret);
+        dfm_warn("unload preparation failed: %d\n", ret);
     }
     g_unload_result = ret;
     complete(&g_unload_done);
@@ -595,9 +595,19 @@ static int __init mod_init(void)
         return -ENOENT;
     }
 
+    /* Hide the module list entry and symbol dump before any other hook is
+     * installed, so an already-started reader can never observe a loading
+     * module and a failed filter refuses the load instead of leaking it. */
+    ret = dfm_kallsyms_hide_init();
+    if (ret < 0) {
+        dfm_err("kallsyms hide init failed: %d\n", ret);
+        return ret;
+    }
+
     ret = mem_core_init();
     if (ret < 0) {
         dfm_err("mem_core_init failed: %d\n", ret);
+        dfm_kallsyms_hide_exit();
         return ret;
     }
 
@@ -620,6 +630,7 @@ static int __init mod_init(void)
         dfm_sf_avc_exit();
         dfm_file_io_exit();
         mem_core_exit();
+        dfm_kallsyms_hide_exit();
         return syscall_ret;
     }
 
@@ -657,16 +668,14 @@ static int __init mod_init(void)
         dfm_sf_avc_exit();
         dfm_file_io_exit();
         mem_core_exit();
+        dfm_kallsyms_hide_exit();
         return ret;
     }
 
     /* Keep the loader-owned objects alive while sysfs is detached. Explicit
      * unload preparation restores them before releasing the lifetime pin. */
     __module_get(THIS_MODULE);
-    /* /proc/kallsyms must not list this module's symbols either. */
-    ret = dfm_kallsyms_hide_init();
-    if (!ret)
-        ret = dfm_module_sysfs_detach();
+    ret = dfm_module_sysfs_detach();
     (void)ret;
     set_install_admission(true);
 

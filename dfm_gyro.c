@@ -68,7 +68,7 @@ struct dfm_gyro_ctx {
 	unsigned int iovlen;
 };
 
-static struct mutex dfm_gyro_lock;
+static struct mutex sensor_state_mutex;
 static bool dfm_gyro_registered;
 static bool dfm_gyro_enabled;
 static pid_t dfm_gyro_tgid;
@@ -452,7 +452,7 @@ static void dfm_gyro_direct_work_fn(struct work_struct *work)
 	    (READ_ONCE(dfm_gyro_direct_task->flags) & PF_EXITING) ||
 	    READ_ONCE(dfm_gyro_direct_task->exit_state)) {
 		/* Retire only; direct_start()/direct_stop() release the task
-		 * reference and buffer under dfm_gyro_lock.  Freeing them from
+		 * reference and buffer under sensor_state_mutex.  Freeing them from
 		 * this worker could race the watchdog calling direct_start(). */
 		WRITE_ONCE(dfm_gyro_direct_active, false);
 		return;
@@ -602,7 +602,7 @@ static int dfm_gyro_direct_start(pid_t tgid)
  * dfm_gyro_direct_work_fn() retire the scanner immediately; this watchdog
  * reclaims its resources and stays armed in case primary goes silent again.
  *
- * We must never take dfm_gyro_lock with a plain lock here: disable/remove
+ * We must never take sensor_state_mutex with a plain lock here: disable/remove
  * holds it while cancel_delayed_work_sync() waits for this callback.  Losing
  * mutex_trylock() to a brief QUERY/SET therefore requeues instead of exiting.
  */
@@ -611,7 +611,7 @@ static void dfm_gyro_fallback_work_fn(struct work_struct *work)
 	s64 now;
 
 	(void)work;
-	if (!mutex_trylock(&dfm_gyro_lock)) {
+	if (!mutex_trylock(&sensor_state_mutex)) {
 		/* QUERY / same-target SET only hold the lock briefly.  Losing this
 		 * attempt must not stop the watchdog: reschedule and retry.  All
 		 * stop paths use cancel_delayed_work_sync(), which also cancels a
@@ -651,7 +651,7 @@ static void dfm_gyro_fallback_work_fn(struct work_struct *work)
 		mod_delayed_work(system_wq, &dfm_gyro_fallback_work,
 				 msecs_to_jiffies(DFM_GYRO_FALLBACK_RETRY_MS));
 out_unlock:
-	mutex_unlock(&dfm_gyro_lock);
+	mutex_unlock(&sensor_state_mutex);
 }
 
 static void dfm_gyro_fallback_start_locked(void)
@@ -949,7 +949,7 @@ static int dfm_gyro_register_locked(void)
 
 int dfm_gyro_init(void)
 {
-	mutex_init(&dfm_gyro_lock);
+	mutex_init(&sensor_state_mutex);
 	INIT_DELAYED_WORK(&dfm_gyro_direct_work, dfm_gyro_direct_work_fn);
 	INIT_DELAYED_WORK(&dfm_gyro_fallback_work, dfm_gyro_fallback_work_fn);
 	dfm_gyro_direct_task = NULL;
@@ -981,7 +981,7 @@ int dfm_gyro_init(void)
 
 void dfm_gyro_exit(void)
 {
-	mutex_lock(&dfm_gyro_lock);
+	mutex_lock(&sensor_state_mutex);
 	WRITE_ONCE(dfm_gyro_enabled, false);
 	dfm_gyro_fallback_stop_locked();
 	dfm_gyro_direct_stop();
@@ -993,8 +993,8 @@ void dfm_gyro_exit(void)
 		if (target)
 			put_task_struct(target);
 	}
-	mutex_unlock(&dfm_gyro_lock);
-	mutex_destroy(&dfm_gyro_lock);
+	mutex_unlock(&sensor_state_mutex);
+	mutex_destroy(&sensor_state_mutex);
 }
 
 long dfm_gyro_ioctl(void __user *arg)
@@ -1010,7 +1010,7 @@ long dfm_gyro_ioctl(void __user *arg)
 	if (req.abi_version != DFM_GYRO_ABI_VERSION)
 		return -EPROTO;
 
-	mutex_lock(&dfm_gyro_lock);
+	mutex_lock(&sensor_state_mutex);
 	switch (req.cmd) {
 	case DFM_GYRO_CMD_SET:
 		if (req.pid <= 0) {
@@ -1118,7 +1118,7 @@ long dfm_gyro_ioctl(void __user *arg)
 	req.direct_events = (u32)atomic64_read(&dfm_gyro_direct_events);
 	req.direct_writes = (u32)atomic64_read(&dfm_gyro_direct_writes);
 	req.direct_addr = (u64)dfm_gyro_direct_base;
-	mutex_unlock(&dfm_gyro_lock);
+	mutex_unlock(&sensor_state_mutex);
 
 	if (ret)
 		return ret;
