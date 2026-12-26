@@ -19,6 +19,7 @@
 /* Use the target kernel's declarations, including its gfp_t/CFI types. */
 #include "avc.h"
 #include "compat.h"
+#include "dfm_log.h"
 
 static const char sf_context[] = "u:r:surfaceflinger:s0";
 static const char netd_context[] = "u:r:netd:s0";
@@ -128,12 +129,12 @@ int dfm_sf_avc_init(void)
         return 0;
     ret = sf_resolve_sid(sf_context, sizeof(sf_context), &sid);
     if (ret) {
-        pr_err("cannot resolve %s: %d\n", sf_context, ret);
+        dfm_err("cannot resolve %s: %d\n", sf_context, ret);
         return ret;
     }
     ret = sf_resolve_sid(netd_context, sizeof(netd_context), &network_sid);
     if (ret) {
-        pr_err("cannot resolve %s: %d\n", netd_context, ret);
+        dfm_err("cannot resolve %s: %d\n", netd_context, ret);
         return ret;
     }
     WRITE_ONCE(sf_sid, sid);
@@ -149,11 +150,11 @@ int dfm_sf_avc_init(void)
     if (ret) {
         WRITE_ONCE(sf_sid, 0);
         WRITE_ONCE(netd_sid, 0);
-        pr_err("avc_denied probe registration failed: %d\n", ret);
+        dfm_err("avc_denied probe registration failed: %d\n", ret);
         return ret;
     }
     WRITE_ONCE(sf_registered, true);
-    pr_info("avc_denied enabled for source %s (sid=%u), "
+    dfm_info("avc_denied enabled for source %s (sid=%u), "
             "netd (sid=%u) socket handoff ready\n", sf_context, sid,
             network_sid);
     return 0;
@@ -166,7 +167,7 @@ void dfm_sf_avc_exit(void)
     WRITE_ONCE(sf_registered, false);
     unregister_kretprobe(&sf_probe);
     if (sf_probe.nmissed || sf_probe.kp.nmissed)
-        pr_warn("missed return=%d entry=%lu; original decisions retained\n",
+        dfm_warn("missed return=%d entry=%lu; original decisions retained\n",
                 sf_probe.nmissed, sf_probe.kp.nmissed);
     WRITE_ONCE(sf_sid, 0);
     WRITE_ONCE(netd_sid, 0);
@@ -179,7 +180,7 @@ bool dfm_sf_avc_ready(void)
 #else
 int dfm_sf_avc_init(void)
 {
-    pr_err("SELinux and return probes are required\n");
+    dfm_err("SELinux and return probes are required\n");
     return -EOPNOTSUPP;
 }
 

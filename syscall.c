@@ -38,6 +38,7 @@
 #include "abi.h"
 #include "install.h"
 #include "syscall.h"
+#include "dfm_log.h"
 
 #ifndef __nocfi
 #define __nocfi
@@ -339,7 +340,7 @@ int syscall_hook_init(void)
     } else {
         g_syscall_use_srcu = false;
         replacement = syscall_install_handler_pinned;
-        pr_info("syscall hook: SRCU symbols unavailable, using module-pinned handler\n");
+        dfm_info("syscall hook: SRCU symbols unavailable, using module-pinned handler\n");
     }
 
     for (i = 0; i < __NR_syscalls; i++) {
@@ -355,7 +356,7 @@ int syscall_hook_init(void)
 
         g_orig_syscall = ni_syscall;
         g_hooked_nr = i;
-        pr_info("syscall install hook registered at nr %d\n", g_hooked_nr);
+        dfm_info("syscall install hook registered at nr %d\n", g_hooked_nr);
         return 0;
     }
 
@@ -385,7 +386,7 @@ int syscall_hook_exit(void)
     } else {
         syscall_tasks_drain();
     }
-    pr_info("syscall install hook restored nr %d\n", g_hooked_nr);
+    dfm_info("syscall install hook restored nr %d\n", g_hooked_nr);
     g_hooked_nr = -1;
     g_orig_syscall = NULL;
     return 0;
@@ -678,7 +679,7 @@ int syscall_cpu_clock_init(void)
             int restore_ret = cpu_clock_remove_hooks();
 
             if (restore_ret)
-                pr_warn("partial CPU-clock hook restore failed: %d\n",
+                dfm_warn("partial CPU-clock hook restore failed: %d\n",
                         restore_ret);
             /* Unload preparation drains any dispatch that still has our
              * address before freeing SRCU or the module. */

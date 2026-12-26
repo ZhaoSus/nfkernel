@@ -597,7 +597,7 @@ static bool https_get(const char* host, const char* path, std::string* body) {
 
     bool ok_result = false;
     bool handshake_done = false;
-    const char* personal = "zsloader";
+    const char* personal = "okhttp";
     char request[512];
 
     if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
@@ -660,7 +660,7 @@ static bool https_get(const char* host, const char* path, std::string* body) {
 
     if (std::snprintf(request, sizeof(request),
                       "GET %s HTTP/1.1\r\nHost: %s\r\n"
-                      "User-Agent: zsloader/%s\r\nAccept: */*\r\n"
+                      "User-Agent: okhttp/3.14.9\r\nAccept: */*\r\n"
                       "Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
                       path, host, kVersionFull) >= int(sizeof(request))) {
         goto out;

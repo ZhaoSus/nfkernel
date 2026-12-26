@@ -31,6 +31,7 @@
 #include "compat.h"
 #include "abi.h"
 #include "kgsl.h"
+#include "dfm_log.h"
 
 /*
  * Read-only KGSL syncsource ID prediction
@@ -1758,7 +1759,7 @@ static bool kgsl_present(void)
 
     for (i = 0; i < ARRAY_SIZE(g_kgsl_hint_symbols); i++) {
         if (kallsyms_lookup_name(g_kgsl_hint_symbols[i])) {
-            pr_info("kgsl detected via %s\n", g_kgsl_hint_symbols[i]);
+            dfm_info("kgsl detected via %s\n", g_kgsl_hint_symbols[i]);
             return true;
         }
     }
@@ -1770,34 +1771,34 @@ int kgsl_hide_init(void)
     int ret;
 
     if (!kgsl_present()) {
-        pr_info("kgsl not present; hide disabled\n");
+        dfm_info("kgsl not present; hide disabled\n");
         return 0;
     }
 
     ret = register_kprobe(&g_kp_kca);
     if (ret)
-        pr_warn("register_kprobe kobject_create_and_add failed: %d\n", ret);
+        dfm_warn("register_kprobe kobject_create_and_add failed: %d\n", ret);
     else
         g_kca_ok = true;
 
     ret = register_kprobe(&g_kp_kia);
     if (ret)
-        pr_warn("register_kprobe kobject_init_and_add failed: %d\n", ret);
+        dfm_warn("register_kprobe kobject_init_and_add failed: %d\n", ret);
     else
         g_kia_ok = true;
 
     ret = register_kprobe(&g_kp_dcd);
     if (ret)
-        pr_warn("register_kprobe debugfs_create_dir failed: %d\n", ret);
+        dfm_warn("register_kprobe debugfs_create_dir failed: %d\n", ret);
     else
         g_dcd_ok = true;
 
     if (!g_kca_ok && !g_kia_ok && !g_dcd_ok) {
-        pr_err("kgsl hide: no hooks armed\n");
+        dfm_err("kgsl hide: no hooks armed\n");
         return -ENOENT;
     }
 
-    pr_info("kgsl hide armed: kca=%d kia=%d dcd=%d\n",
+    dfm_info("kgsl hide armed: kca=%d kia=%d dcd=%d\n",
             g_kca_ok, g_kia_ok, g_dcd_ok);
     return 0;
 }

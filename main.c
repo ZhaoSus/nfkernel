@@ -46,8 +46,8 @@
 #include "dfm_gyro.h"
 
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("DFM");
-MODULE_DESCRIPTION("DFM lab debug module");
+MODULE_AUTHOR("dfm");
+MODULE_DESCRIPTION("dfm");
 
 static DEFINE_SPINLOCK(g_install_lock);
 static bool g_accept_installs;

@@ -18,6 +18,7 @@
 #include "compat.h"
 #include "abi.h"
 #include "file_io.h"
+#include "dfm_log.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 MODULE_IMPORT_NS("VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
@@ -326,7 +327,7 @@ int dfm_file_io_init(void)
      * not export them). With a NULL slot, the first file I/O would jump
      * through NULL; disable file I/O cleanly instead. */
     if (!dfm_override_creds || !dfm_revert_creds) {
-        pr_warn("file I/O disabled: override_creds/revert_creds unavailable\n");
+        dfm_warn("file I/O disabled: override_creds/revert_creds unavailable\n");
         return -EOPNOTSUPP;
     }
 
@@ -347,13 +348,13 @@ int dfm_file_io_init(void)
         ret = set_security_override_from_ctx(cred, secctx);
     }
     if (ret) {
-        pr_err("failed to set file I/O context %s: %d\n", secctx, ret);
+        dfm_err("failed to set file I/O context %s: %d\n", secctx, ret);
         put_cred(cred);
         return ret;
     }
 
     g_file_cred = cred;
-    pr_info("file I/O context: %s\n", secctx);
+    dfm_info("file I/O context: %s\n", secctx);
     return 0;
 }
 

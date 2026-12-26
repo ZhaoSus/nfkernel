@@ -18,6 +18,7 @@
 
 #include "abi.h"
 #include "touch_v2.h"
+#include "dfm_log.h"
 
 /*
  * Touch Aim V2: synthetic multi-touch is queued by the kernel aim thread (or
@@ -267,7 +268,7 @@ static void touch_v2_recover_overflow_locked(void)
 {
     int i;
 
-    pr_warn_ratelimited("event pool full; releasing synthetic contacts\n");
+    dfm_warn_ratelimited("event pool full; releasing synthetic contacts\n");
     g_touch_v2_event_count = 0;
     for (i = 0; i < TOUCH_V2_MAX_SLOTS; ++i) {
         g_touch_v2_map[i] = -1;
@@ -901,7 +902,7 @@ static int touch_v2_register_hooks_locked(void)
     if (!event_ret)
         g_touch_v2_input_event_registered = true;
     else
-        pr_warn("register input_event kprobe failed: %d\n", event_ret);
+        dfm_warn("register input_event kprobe failed: %d\n", event_ret);
 
     memset(&g_touch_v2_input_inject_event_kp, 0,
            sizeof(g_touch_v2_input_inject_event_kp));
@@ -912,7 +913,7 @@ static int touch_v2_register_hooks_locked(void)
     if (!inject_ret)
         g_touch_v2_input_inject_event_registered = true;
     else
-        pr_warn("register input_inject_event kprobe failed: %d\n",
+        dfm_warn("register input_inject_event kprobe failed: %d\n",
                 inject_ret);
 
     if (!g_touch_v2_input_event_registered) {
@@ -923,7 +924,7 @@ static int touch_v2_register_hooks_locked(void)
         return event_ret ? event_ret : -ENOENT;
     }
 
-    pr_info("event-pool hooks ready input_event=%d input_inject_event=%d\n",
+    dfm_info("event-pool hooks ready input_event=%d input_inject_event=%d\n",
             g_touch_v2_input_event_registered ? 1 : 0,
             g_touch_v2_input_inject_event_registered ? 1 : 0);
     g_touch_v2_initialized = true;

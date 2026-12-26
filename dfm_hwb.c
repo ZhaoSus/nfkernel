@@ -54,6 +54,7 @@
 #include "compat.h"
 #include "abi.h"
 #include "dfm_hwb.h"
+#include "dfm_log.h"
 
 #ifndef __nocfi
 #define __nocfi __attribute__((no_sanitize("cfi")))
@@ -1818,7 +1819,7 @@ static int dfm_hwb_hooks_remove_locked(void)
         /* The session file can close even if a hook remains reachable. */
         __module_get(THIS_MODULE);
         g_hwb_cleanup_pinned = true;
-        pr_err("dfm: hardware breakpoint cleanup failed: %d\n", ret);
+        dfm_err("dfm: hardware breakpoint cleanup failed: %d\n", ret);
     } else if (!ret && g_hwb_cleanup_pinned) {
         g_hwb_cleanup_pinned = false;
         module_put(THIS_MODULE);

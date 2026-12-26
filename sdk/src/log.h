@@ -10,10 +10,10 @@ inline void log(int priority, const char* format, ...) {
     va_list args, android_args;
     va_start(args, format);
     va_copy(android_args, args);
-    std::fputs("[zskernel] ", stderr);
+    std::fputs("[dfm] ", stderr);
     std::vfprintf(stderr, format, args);
     std::fputc('\n', stderr);
-    __android_log_vprint(priority, "zskernel", format, android_args);
+    __android_log_vprint(priority, "dfm", format, android_args);
     va_end(android_args);
     va_end(args);
 }

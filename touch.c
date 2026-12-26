@@ -20,6 +20,8 @@
 
 #include "abi.h"
 #include "touch.h"
+#include "dfm_log.h"
+
 
 #define TOUCH_MAX_SLOTS 10
 #define TOUCH_MAX_EVENTS 256
@@ -516,7 +518,7 @@ static void touch_note_reject(int reason, const char *path)
 
     /* 只在真“可疑”的拒因(uid 通过后仍被过滤)上落 dmesg, 且限速. */
     if (reason == TOUCH_REJECT_CAPS)
-        pr_warn_ratelimited(
+        dfm_warn_ratelimited(
             "touch reject reason=caps uid=%u comm=%s path=%s\n",
             current_uid().val, current->comm, path ? path : "?");
 }
@@ -597,7 +599,7 @@ static int touch_try_patch_file(struct file *file)
         (!touch_test_bit(BTN_TOUCH, idev->keybit) &&
          !touch_test_bit(BTN_TOOL_FINGER, idev->keybit))) {
         touch_note_reject(TOUCH_REJECT_CAPS, path);
-        pr_warn_ratelimited(
+        dfm_warn_ratelimited(
             "touch reject reason=btn_touch uid=%u comm=%s path=%s (缺 BTN_TOUCH/BTN_TOOL_FINGER, 疑幻影设备)\n",
             current_uid().val, current->comm, path);
         return 0;
@@ -650,7 +652,7 @@ static int touch_try_patch_file(struct file *file)
     spin_unlock_irqrestore(&g_touch_binding_lock, flags);
 
     schedule_work(&g_touch_stop_read_work);
-    pr_info("touch proxy installed on %s for %s (absX=[%d,%d] absY=[%d,%d])\n",
+    dfm_info("touch proxy installed on %s for %s (absX=[%d,%d] absY=[%d,%d])\n",
             path, current->comm,
             g_touch_status.abs_x_min, g_touch_status.abs_x_max,
             g_touch_status.abs_y_min, g_touch_status.abs_y_max);

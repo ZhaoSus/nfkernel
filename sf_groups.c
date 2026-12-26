@@ -17,6 +17,7 @@
 #include "compat.h"
 #include "abi.h"
 #include "sf_groups.h"
+#include "dfm_log.h"
 
 #define DFM_AID_SYSTEM 1000U
 #define DFM_AID_INPUT  1004U
@@ -167,7 +168,7 @@ long dfm_sf_groups_acquire(void __user *arg)
         return -EFAULT;
 
     if (req.out_added)
-        pr_info("tgid=%d tid=%d added=0x%x groups=%u\n",
+        dfm_info("tgid=%d tid=%d added=0x%x groups=%u\n",
                 task_tgid_nr(current), task_pid_nr(current), req.out_added,
                 req.out_group_count);
     return 0;
