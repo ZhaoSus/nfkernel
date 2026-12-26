@@ -896,8 +896,20 @@ static bool proc_module_present(const char* name) {
     return found;
 }
 
+static int open_install_fd();
+
+/* A loaded driver hides its /proc/modules record, so absence there no longer
+ * proves absence of the module.  The private install syscall is authoritative:
+ * it creates a normal driver handle if and only if this driver is live. */
 static bool is_module_loaded() {
-    return proc_module_present("dfm");
+    if (proc_module_present("dfm"))
+        return true;
+    const int fd = open_install_fd();
+    if (fd >= 0) {
+        close(fd);
+        return true;
+    }
+    return false;
 }
 
 static bool write_text_file(const char* path, const char* text) {
