@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/kallsyms.h>
-#include <linux/kprobe.h>
+#include <linux/kprobes.h>
 #include <linux/string.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
